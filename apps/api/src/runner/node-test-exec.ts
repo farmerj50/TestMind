@@ -101,6 +101,8 @@ export type RunExecRequest = {
   runTimeout?: number;
   abortSignal?: AbortSignal;
   trace?: 'on' | 'off' | 'retain-on-failure' | 'on-first-retry';
+  /** Test-target runs: force every browser connection through this egress proxy (lib/egress-proxy.ts). */
+  egressProxy?: string;
 };
 
 export type RunExecResult = {
@@ -470,7 +472,7 @@ export async function runTests(req: RunExecRequest): Promise<RunExecResult> {
         absConfigPath = alt;
       }
     }
-    const traceConfig = await createRestrictedTraceConfig(absConfigPath, path.join(path.dirname(req.jsonOutPath), 'test-results'), req.trace);
+    const traceConfig = await createRestrictedTraceConfig(absConfigPath, path.join(path.dirname(req.jsonOutPath), 'test-results'), req.trace, { proxyServer: req.egressProxy });
     const configArg = normalizePath(traceConfig.path);
     args.push("--config", configArg);
 

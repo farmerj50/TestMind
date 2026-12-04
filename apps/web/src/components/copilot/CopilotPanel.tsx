@@ -13,7 +13,9 @@ import {
   Play,
   Layers,
 } from "lucide-react";
+import { Link } from "react-router-dom";
 import { useCopilot, type Message, type CopilotStats } from "../../context/CopilotContext";
+import { CopilotCards, isInternalPath } from "./CopilotCards";
 
 // ─── Route-aware quick actions ────────────────────────────────────────────────
 
@@ -35,6 +37,26 @@ function getQuickActions(route: string, stats: CopilotStats | null, isViewerOnly
     actions.push({ label: "Explain this test run", icon: Layers, prompt: "Explain what this test run did and what the results mean" });
     actions.push({ label: "What should the team check?", icon: FileCode2, prompt: "Based on the current failures, what should the team investigate first?" });
     return actions.slice(0, 4);
+  }
+
+  // On a specific Autonomous QE run or test run page, offer questions about THAT record -
+  // Copilot resolves the ID from the page and answers from its real data.
+  const qeRun = route.match(/^\/operator\/qe\/(c[a-z0-9]{24})/)?.[1];
+  if (qeRun) {
+    return [
+      { label: "Where are the tests this run created?", icon: FileCode2, prompt: `Where are the tests created by job ${qeRun}?` },
+      { label: "Why did this run fail?", icon: Search, prompt: `Analyze the failures in job ${qeRun} and tell me the likely root causes.` },
+      { label: "Show scenario coverage", icon: Layers, prompt: `What is the scenario coverage status for job ${qeRun}?` },
+      { label: "Compare with previous runs", icon: Wrench, prompt: `Compare job ${qeRun} with my previous runs.` },
+    ];
+  }
+  const testRun = route.match(/^\/test-runs\/(c[a-z0-9]{24})/)?.[1];
+  if (testRun) {
+    return [
+      { label: "Explain these failures", icon: Search, prompt: `Analyze the failures in test run ${testRun}.` },
+      { label: "Compare with previous run", icon: Layers, prompt: `Compare test run ${testRun} with the previous run.` },
+      { label: "Show logs and artifacts", icon: FileCode2, prompt: `Where are the logs and artifacts for test run ${testRun}?` },
+    ];
   }
 
   if (route.startsWith("/qa-agent")) {
@@ -91,6 +113,31 @@ function getQuickActions(route: string, stats: CopilotStats | null, isViewerOnly
 
 // ─── Code block renderer ──────────────────────────────────────────────────────
 
+// Inline markdown: [text](/internal/path) links, `code`, **bold**. Only same-origin app paths
+// become links; any other URL (e.g. one echoed from untrusted test output) stays plain text.
+function renderInline(text: string, keyBase: number) {
+  const out: React.ReactNode[] = [];
+  const re = /\[([^\]\n]{1,200})\]\(([^)\s]{1,600})\)|`([^`\n]{1,400})`|\*\*([^*\n]{1,300})\*\*/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m[1] !== undefined) {
+      out.push(isInternalPath(m[2])
+        ? <Link key={`${keyBase}-${k++}`} to={m[2]} className="text-violet-300 underline underline-offset-2 hover:text-violet-200">{m[1]}</Link>
+        : <span key={`${keyBase}-${k++}`}>{m[1]} ({m[2]})</span>);
+    } else if (m[3] !== undefined) {
+      out.push(<code key={`${keyBase}-${k++}`} className="rounded bg-white/10 px-1 py-0.5 font-mono text-[11px] break-all">{m[3]}</code>);
+    } else {
+      out.push(<strong key={`${keyBase}-${k++}`} className="text-white">{m[4]}</strong>);
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
 function renderContent(text: string) {
   const parts = text.split(/(```[\w]*\n[\s\S]*?```)/g);
   return parts.map((part, i) => {
@@ -112,7 +159,7 @@ function renderContent(text: string) {
     }
     return (
       <span key={i} className="whitespace-pre-wrap leading-relaxed">
-        {part}
+        {renderInline(part, i)}
       </span>
     );
   });
@@ -160,7 +207,8 @@ function MessageBubble({ message }: { message: Message }) {
       <div className="shrink-0 h-7 w-7 rounded-xl bg-gradient-to-br from-violet-500 to-blue-600 flex items-center justify-center shadow-md shadow-violet-500/30">
         <Bot className="h-3.5 w-3.5 text-white" />
       </div>
-      <div className="max-w-[85%]">
+      <div className="max-w-[85%] min-w-0">
+        {message.cards && <CopilotCards cards={message.cards} />}
         <div className="bg-white/[0.05] border border-white/10 text-slate-200 rounded-[22px] rounded-tl-sm px-4 py-2.5 text-sm">
           {isEmpty ? <TypingDots /> : renderContent(message.content)}
           {message.isStreaming && !isEmpty && (
@@ -169,6 +217,9 @@ function MessageBubble({ message }: { message: Message }) {
         </div>
         <div className="text-[10px] text-slate-500 mt-1">
           {new Date(message.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+          {message.toolsUsed && message.toolsUsed.length > 0 && (
+            <span title={message.toolsUsed.join(", ")}> · read {message.toolsUsed.length} TestMind data source{message.toolsUsed.length === 1 ? "" : "s"}</span>
+          )}
         </div>
       </div>
     </div>
@@ -287,7 +338,7 @@ function WelcomeState({
 // ─── Main panel ───────────────────────────────────────────────────────────────
 
 export function CopilotPanel() {
-  const { isOpen, messages, isStreaming, stats, close, send, clear, currentRoute, isViewerOnly } = useCopilot();
+  const { isOpen, messages, isStreaming, stats, close, send, clear, currentRoute, isViewerOnly, focus } = useCopilot();
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -341,8 +392,8 @@ export function CopilotPanel() {
                 <h2 className="text-sm font-semibold tracking-wide text-white leading-none">
                   TestMind Copilot
                 </h2>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  AI triage, generation, and recovery
+                <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                  {focus ? <>Focused on {focus.kind === "operator_job" ? "job" : "run"} <span className="font-mono">{focus.id.slice(0, 12)}…</span></> : "Read-only access to your jobs, runs and specs"}
                 </p>
               </div>
               <button

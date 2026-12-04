@@ -16,10 +16,10 @@ import { withTimeout } from "./repair-policy.js";
 import {
   looksAuthGated,
   probeSelectorCandidates,
+  semanticMatch,
   type ProbeTarget,
 } from "../../testmind/runtime/live-page-probe.js";
-import { generateSelectorSuggestions } from "../../testmind/adapters/playwright-ts/generator.js";
-import { guessValue } from "../../testmind/pipeline/generate-plan.js";
+import { fieldIdentifierTokens, generateSelectorSuggestions } from "../../testmind/adapters/playwright-ts/generator.js";
 import type { LocatorBucket, PendingLocatorPromotion } from "../../lib/locator-promotion.js";
 
 export type { PendingLocatorPromotion };
@@ -40,7 +40,7 @@ const OUTER_TIMEOUT_BUFFER_MS = 3000;
 const MISSING_LOCATOR_COMMENT_RE =
   /\/\/ Missing locator (\w+)\.(\S+?) on (\S+?); add it to shared locators and rerun generation\./;
 
-type ExtractedSite = {
+export type ExtractedSite = {
   kind: "fill" | "click";
   rawSelectorText: string;
   bucket: LocatorBucket;
@@ -95,23 +95,32 @@ function extractMissingLocatorSites(blockText: string): ExtractedSite[] {
   return sites;
 }
 
-// generateSelectorSuggestions's last-resort fallback candidates ("input", "button") are
-// pushed in a fixed order regardless of step kind, because that function's only other
-// consumer is a human-reviewed suggestions sidecar file where order doesn't matter. Tier 2
-// is the first caller that blindly takes the first resolving candidate, so a click target
-// can otherwise land on the page's one <input> before ever trying <button> - confirmed live
-// against a real page (a submit <button> with no type="submit" attribute, one bare <input>
-// on the page) during manual validation. Reordering only the generic tail, kind-aware,
-// fixes this without touching the shared generator.ts function or its other consumer.
+// generateSelectorSuggestions ends with bare "input" and "button" as last resorts for a
+// human-reviewed suggestions file. They identify nothing, so they are never acceptable repair
+// candidates: a repair that lands on "the first button on the page" can click any control.
 const GENERIC_FALLBACK_CANDIDATES = new Set(["input", "button"]);
 
-function reorderCandidatesForKind(candidates: string[], kind: ProbeTarget["kind"]): string[] {
-  const specific = candidates.filter((c) => !GENERIC_FALLBACK_CANDIDATES.has(c));
-  const generic = candidates.filter((c) => GENERIC_FALLBACK_CANDIDATES.has(c));
-  const genericOrder = kind === "click" ? ["button", "input"] : ["input", "button"];
-  const orderedGeneric = genericOrder.filter((c) => generic.includes(c));
-  return [...specific, ...orderedGeneric];
+export function repairCandidates(site: Pick<ExtractedSite, "name" | "rawSelectorText">): string[] {
+  return generateSelectorSuggestions(site.name, site.rawSelectorText, undefined)
+    .filter((c) => !GENERIC_FALLBACK_CANDIDATES.has(c.trim().toLowerCase()));
 }
+
+/** Who the step meant to act on, from the original step only. */
+export function siteIdentity(site: Pick<ExtractedSite, "name" | "rawSelectorText">): NonNullable<ProbeTarget["identity"]> {
+  const raw = site.rawSelectorText.trim();
+  const tokens = [...fieldIdentifierTokens(raw)];
+  if (/^[\w-]+$/.test(raw)) tokens.push(raw);
+  tokens.push(site.name);
+  return { tokens: [...new Set(tokens)], originalSelector: raw };
+}
+
+/**
+ * A fill value may come only from the original test specification or authorized test data. The
+ * legacy placeholder steps this rule repairs do not carry their value (the generator dropped it), and
+ * no authorized test-data source is wired in, so by default nothing is recovered and any fill step
+ * makes the whole repair decline. Values are never guessed.
+ */
+export type FillValueResolver = (site: Pick<ExtractedSite, "pagePath" | "bucket" | "name" | "rawSelectorText">) => string | null;
 
 function buildPageUrl(baseUrl: string, pagePath: string): string | null {
   try {
@@ -128,7 +137,14 @@ function logMetric(event: string, detail?: Record<string, unknown>) {
 export type LiveSelectorProbeDeps = {
   /** Injectable for tests; defaults to the real browser-driving implementation. */
   probe?: typeof probeSelectorCandidates;
+  /** Authorized test-data source for fill values. Default: none (fill steps decline). */
+  resolveFillValue?: FillValueResolver;
 };
+
+function decline(pagePath: string, reason: string): null {
+  logMetric("live_probe_declined", { pagePath, reason });
+  return null;
+}
 
 export async function tryLiveSelectorProbeRepair(
   context: AiExecutionContext,
@@ -154,9 +170,24 @@ export async function tryLiveSelectorProbeRepair(
     return null;
   }
 
+  // All or nothing: every placeholder in the failing test must be repairable in this attempt. A
+  // placeholder left behind is a silent no-op step, so a "partly repaired" test can pass without
+  // doing what it claims - that is never reported as a repair.
+  if (allSites.some((s) => s.pagePath !== sharedPagePath)) return decline(sharedPagePath, "placeholders span more than one page");
   const maxSites = options?.maxSitesPerAttempt ?? DEFAULT_MAX_SITES_PER_ATTEMPT;
-  const sites = allSites.filter((s) => s.pagePath === sharedPagePath).slice(0, maxSites);
-  if (sites.length === 0) return null;
+  if (allSites.length > maxSites) return decline(sharedPagePath, `more placeholders (${allSites.length}) than one attempt may repair (${maxSites})`);
+  const sites = allSites;
+  const blockPlaceholders = (selectedBlock.block.match(new RegExp(MISSING_LOCATOR_COMMENT_RE.source, "g")) ?? []).length;
+  if (blockPlaceholders !== sites.length) return decline(sharedPagePath, "a placeholder is outside a recognised Fill/Click step");
+
+  // Fill values come only from the original specification or authorized test data; never guessed.
+  const resolveFillValue = deps.resolveFillValue ?? (() => null);
+  const fillValues = new Map<ExtractedSite, string>();
+  for (const site of sites.filter((s) => s.kind === "fill")) {
+    const value = resolveFillValue(site);
+    if (typeof value !== "string") return decline(sharedPagePath, `no authorized value for fill step ${site.bucket}.${site.name}`);
+    fillValues.set(site, value);
+  }
 
   const pageUrl = buildPageUrl(baseUrl, sharedPagePath);
   if (!pageUrl) return null;
@@ -164,11 +195,10 @@ export async function tryLiveSelectorProbeRepair(
   const targets: ProbeTarget[] = sites.map((site) => ({
     key: `${site.bucket}.${site.name}`,
     kind: site.kind,
-    candidates: reorderCandidatesForKind(
-      generateSelectorSuggestions(site.name, site.rawSelectorText, undefined),
-      site.kind
-    ),
+    candidates: repairCandidates(site),
+    identity: siteIdentity(site),
   }));
+  if (targets.some((t) => t.candidates.length === 0)) return decline(sharedPagePath, "a step has no specific selector candidate");
 
   const totalBudgetMs = options?.totalBudgetMs;
   logMetric("live_probe_attempted", { pagePath: sharedPagePath, sites: sites.length });
@@ -193,64 +223,66 @@ export async function tryLiveSelectorProbeRepair(
   }
 
   let nextBlock = selectedBlock.block;
-  const resolved: Array<{ site: ExtractedSite; selector: string; matchCount: number | null }> = [];
+  const resolved: Array<{ site: ExtractedSite; selector: string; matchCount: number; semantic: { identity: string; role: string } }> = [];
 
   for (const site of sites) {
-    const result = outcome.results.find((r) => r.key === `${site.bucket}.${site.name}`);
-    if (!result?.selectedSelector) continue;
+    const target = targets.find((t) => t.key === `${site.bucket}.${site.name}`)!;
+    const result = outcome.results.find((r) => r.key === target.key);
+    if (!result?.selectedSelector) return decline(sharedPagePath, `unresolved: ${target.key}`);
+    // Re-check what the probe reported (defence in depth; the probe is injectable).
+    if (result.matchCount !== 1) return decline(sharedPagePath, `ambiguous: ${target.key} matched ${result.matchCount}`);
+    if (!result.element) return decline(sharedPagePath, `no element description for ${target.key}`);
+    const verdict = semanticMatch(site.kind, result.selectedSelector, result.element, target.identity);
+    if ("reason" in verdict) return decline(sharedPagePath, `semantic mismatch for ${target.key}: ${verdict.reason}`);
 
-    const replacement =
-      site.kind === "fill"
-        // .first() matches this codebase's existing convention for resolved-but-possibly-
-        // ambiguous locators (see findFirstWorkingLocator's generated code) - required here
-        // because matchCount > 1 candidates are deliberately still applied for the one-off
-        // repair even though they're excluded from promotion; without .first() a non-unique
-        // selector would throw a Playwright strict-mode violation at rerun time.
-        ? `await page.locator(${JSON.stringify(result.selectedSelector)}).first().fill(${JSON.stringify(guessValue(site.name))});`
-        : `await page.locator(${JSON.stringify(result.selectedSelector)}).first().click();`;
+    // No .first(): the selector matched exactly one element, and if that ever stops being true the
+    // repaired test must fail loudly (strict mode) rather than act on whichever element comes first.
+    const locator = `page.locator(${JSON.stringify(result.selectedSelector)})`;
+    const replacement = site.kind === "fill"
+      ? `await ${locator}.fill(${JSON.stringify(fillValues.get(site))});`
+      : `await ${locator}.click();`;
 
     const withPatch = nextBlock.replace(site.commentText, replacement);
-    if (withPatch === nextBlock) continue; // comment text not found (shouldn't happen); skip this site
+    if (withPatch === nextBlock) return decline(sharedPagePath, `placeholder text not found for ${target.key}`);
     nextBlock = withPatch;
-    resolved.push({ site, selector: result.selectedSelector, matchCount: result.matchCount });
+    resolved.push({ site, selector: result.selectedSelector, matchCount: 1, semantic: { identity: verdict.identity, role: verdict.role } });
   }
-
-  if (resolved.length === 0) {
-    logMetric("live_probe_navigation_failed", { pagePath: sharedPagePath, reason: "no candidate resolved" });
-    return null;
-  }
+  if (MISSING_LOCATOR_COMMENT_RE.test(nextBlock)) return decline(sharedPagePath, "a placeholder remains after patching");
 
   logMetric("live_probe_selector_found", { pagePath: sharedPagePath, resolvedCount: resolved.length });
 
-  const pendingLocatorPromotion: PendingLocatorPromotion[] = [];
-  for (const r of resolved) {
-    if (r.matchCount === 1) {
-      logMetric("live_probe_unique_selector_found", { name: r.site.name, selector: r.selector });
-      pendingLocatorPromotion.push({
-        projectId: context.scope.projectId,
-        pagePath: sharedPagePath,
-        bucket: r.site.bucket,
-        name: r.site.name,
-        selector: r.selector,
-        fallbacks: [],
-        matchCount: r.matchCount,
-      });
-    }
-  }
+  // Every resolved locator is unique AND semantically verified; promotion still waits for the
+  // complete repaired test to pass verification (see staged-repair.ts).
+  const pendingLocatorPromotion: PendingLocatorPromotion[] = resolved.map((r) => ({
+    projectId: context.scope.projectId,
+    pagePath: sharedPagePath,
+    bucket: r.site.bucket,
+    name: r.site.name,
+    selector: r.selector,
+    fallbacks: [],
+    matchCount: r.matchCount,
+    semanticVerified: true,
+  }));
+  const sideEffectSteps = resolved.filter((r) => r.site.kind === "click").map((r) => `${r.site.bucket}.${r.site.name}`);
 
   logMetric("live_probe_patch_generated", { resolvedCount: resolved.length, promotable: pendingLocatorPromotion.length });
 
   return {
     kind: "rule",
     patchedSpec: replaceSelectedTestBlock(specContent, selectedBlock, nextBlock),
-    summary: `Auto-replaced ${resolved.length} missing locator(s) via live-page verification`,
+    summary: `Proposed live-probe repair for ${resolved.length} step(s); pending verification`,
     note: "rule-based live-selector-probe",
     fixType: "rule_fixed",
     fixDetails: {
       tier: "live-probe",
+      requiresStagedVerification: true,
+      // Values typed by the repair, all from the authorized resolver; checked again before publication.
+      authorizedFillValues: [...fillValues.values()],
       healingAttemptId: context.job.attemptId,
       testCaseId: context.job.testCaseId,
-      resolved: resolved.map((r) => ({ name: r.site.name, bucket: r.site.bucket, selector: r.selector, matchCount: r.matchCount })),
+      pagePath: sharedPagePath,
+      sideEffectSteps,
+      resolved: resolved.map((r) => ({ name: r.site.name, bucket: r.site.bucket, kind: r.site.kind, selector: r.selector, matchCount: r.matchCount, semantic: r.semantic, valueSource: r.site.kind === "fill" ? "authorized" : undefined })),
       pendingLocatorPromotion,
     },
   };

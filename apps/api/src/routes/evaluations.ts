@@ -70,7 +70,7 @@ export async function evaluationRoutes(app: FastifyInstance) {
       },
     });
 
-    await enqueueEvaluationRun({ runId: run.id, projectId });
+    await enqueueEvaluationRun({ runId: run.id, projectId }, { kind: "root", actor: { type: "user", id: userId }, origin: "manual" });
     await recordAuditLog({ projectId, actorId: userId, action: "evaluation_run.created", targetType: "EvaluationRun", targetId: run.id });
     return reply.code(202).send({ runId: run.id });
   });

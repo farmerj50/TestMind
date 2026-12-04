@@ -116,7 +116,7 @@ export default async function jenkinsRoutes(app: FastifyInstance) {
       },
     });
 
-    await enqueueOperatorJob(job.id);
+    await enqueueOperatorJob(job.id, { kind: "root", actor: { type: "system", id: "jenkins-webhook" }, origin: "api" });
 
     return reply.code(202).send({ jobId: job.id, type: jobType, status: "queued" });
   });
@@ -405,7 +405,7 @@ export default async function jenkinsRoutes(app: FastifyInstance) {
       },
     });
 
-    await enqueueOperatorJob(job.id);
+    await enqueueOperatorJob(job.id, { kind: "root", actor: { type: "user", id: userId }, origin: "manual" });
     return reply.code(202).send({ jobId: job.id, type: jobType, status: "queued" });
   });
 

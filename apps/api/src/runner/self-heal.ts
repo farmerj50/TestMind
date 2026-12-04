@@ -1,6 +1,7 @@
 import { prisma } from '../prisma.js';
-import { enqueueSelfHeal } from './queue.js';
+import { enqueueSelfHeal, type Metering } from './queue.js';
 import { extractTestTitle } from './test-title.js';
+import { classifyRepairability } from '../ai/core/repair-policy.js';
 
 const TestResultStatus = {
   passed: "passed",
@@ -14,6 +15,7 @@ const HealingStatus = {
   running: "running",
   succeeded: "succeeded",
   failed: "failed",
+  skipped: "skipped",
 } as const;
 
 const MAX_ATTEMPTS_PER_SPEC = (() => {
@@ -37,6 +39,8 @@ async function queueHealingAttemptForTarget(input: {
   testResultId: string;
   testCaseId: string;
   testTitle?: string | null;
+  /** Explicit attribution (e.g. a /v1 service principal). Default: an automatic system-initiated AI repair. */
+  metering?: Metering;
 }): Promise<QueueHealResult> {
   const run = await prisma.testRun.findUnique({
     where: { id: input.runId },
@@ -84,7 +88,7 @@ async function queueHealingAttemptForTarget(input: {
       testCaseId: input.testCaseId,
       status: TestResultStatus.failed,
     },
-    select: { id: true, testCaseId: true, testCase: { select: { key: true, title: true } } },
+    select: { id: true, testCaseId: true, message: true, testCase: { select: { key: true, title: true } } },
   });
   if (!targetFailure) return { status: "blocked", reason: "target_not_failed" };
 
@@ -111,6 +115,28 @@ async function queueHealingAttemptForTarget(input: {
     return { status: "blocked", reason: "max_attempts_per_spec" };
   }
 
+  // Dependency-aware routing: a missing module, broken import, unloadable spec, environment/auth
+  // failure or suspected product defect is never "repaired" by editing the test. Record an
+  // auditable escalation (counts toward the per-test cap, so it is not retried in a loop).
+  const repairability = classifyRepairability(targetFailure.message);
+  if (!repairability.repairable) {
+    await prisma.testHealingAttempt.create({
+      data: {
+        run: { connect: { id: input.runId } },
+        testResult: { connect: { id: targetFailure.id } },
+        testCase: { connect: { id: targetFailure.testCaseId } },
+        attempt: attemptsSoFar + 1,
+        status: HealingStatus.skipped,
+        summary: `Not repaired (${repairability.kind}): ${repairability.reason}`,
+        repairReason: repairability.reason,
+        error: `not_repairable:${repairability.kind}${repairability.modules.length ? ` (${repairability.modules.join(", ")})` : ""}`,
+        response: { mode: "escalated", kind: repairability.kind, modules: repairability.modules },
+      },
+    });
+    console.log(`[self-heal] not repairing testResult=${targetFailure.id}: ${repairability.kind}`);
+    return { status: "blocked", reason: `not_repairable_${repairability.kind}` };
+  }
+
   const healingAttempt = await prisma.testHealingAttempt.create({
     data: {
       run: { connect: { id: input.runId } },
@@ -132,7 +158,7 @@ async function queueHealingAttemptForTarget(input: {
     testTitle: extractTestTitle(input.testTitle ?? targetFailure.testCase?.title ?? null),
     headed: headful,
     baseUrl,
-  });
+  }, input.metering ?? { kind: "root", actor: { type: "system", id: "self-heal" }, origin: "repair" });
 
   return { status: "queued", attemptId: healingAttempt.id };
 }
@@ -184,6 +210,7 @@ export async function scheduleSelfHealingForTarget(input: {
   testResultId: string;
   testCaseId: string;
   testTitle?: string | null;
+  metering?: Metering;
 }) {
   return queueHealingAttemptForTarget(input);
 }

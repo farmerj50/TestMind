@@ -34,7 +34,7 @@ test('risk selection preserves existing scores and applies test and generation l
   assert.equal(result.selectedTestIds[0], 'cart-1'); assert.equal(result.proposedTests[0].route, '/pay'); assert.equal(result.unrankable.length, 1);
   assert.throws(() => risk.selectWorkflowRisk(snapshot, '2026-11-09T00:00:00Z', 1, 0), /bounds/);
 });
-const service = loadTs('apps/api/src/runner/api-test-service.ts', { undici: {}, '../prisma.js': { prisma: {} }, '@testmind/core/workflow': core, '../lib/workflow-http.js': {}, '../lib/workflow-execution-policy.js': {} });
+const service = loadTs('apps/api/src/runner/api-test-service.ts', { './api-test-http.js': {}, '../prisma.js': { prisma: {} }, '@testmind/core/workflow': core, '../lib/workflow-http.js': {}, '../lib/workflow-execution-policy.js': {} });
 
 test('atomic child claim permits one executor and preserves completed runs on redelivery', async () => {
   const policy = loadTs('apps/api/src/lib/workflow-execution-policy.ts', { '../prisma.js': {}, './workflow-version.js': {}, '@testmind/core/workflow': core });
@@ -51,8 +51,9 @@ test('actual UI worker exits duplicate delivery before preparing files or launch
   const policy = loadTs('apps/api/src/lib/workflow-execution-policy.ts', { '../prisma.js': {}, './workflow-version.js': {}, '@testmind/core/workflow': core });
   loadTs('apps/api/src/runner/worker.ts', {
     bullmq: { Worker }, 'fs/promises': {}, fs: {}, execa: {}, '../prisma.js': { prisma: { testRun: model } }, './redis.js': { redis: {} },
-    './workdir.js': {}, './git.js': {}, './node-test-exec.js': { runTests: () => launched++ }, '../lib/qe-credentials.js': {}, '../lib/repair-verification.js': {}, '../testmind/pipeline/qe-codegen.js': { QE_AUTH_ENV: { email: 'TM_QE_AUTH_EMAIL', password: 'TM_QE_AUTH_PASSWORD', loginPath: 'TM_QE_LOGIN_PATH' } }, './result-parsers.js': {}, './persist-run-results.js': {}, './self-heal.js': {}, './finalize-latest-test-state.js': {},
+    './workdir.js': {}, './git.js': {}, './node-test-exec.js': { runTests: () => launched++ }, '../lib/qe-credentials.js': {}, '../lib/repair-verification.js': {}, '../testmind/pipeline/qe-codegen.js': { QE_AUTH_ENV: { email: 'TM_QE_AUTH_EMAIL', password: 'TM_QE_AUTH_PASSWORD', loginPath: 'TM_QE_LOGIN_PATH' } }, './result-parsers.js': {}, './persist-run-results.js': {}, './self-heal.js': {}, './finalize-latest-test-state.js': {}, './run-reporting.js': { playwrightFailureKind: () => 'assertion', runnerArtifactReferences: () => [] }, '../testmind/suite-sync.js': { findMissingLocalImports: async () => [], describeMissingImports: () => '' }, './live-preview-guard.js': loadTs('apps/api/src/runner/live-preview-guard.ts'), '../lib/outbound-policy.js': { checkTestTarget: async () => ({}), OutboundPolicyError: class extends Error {} }, '../lib/egress-proxy.js': { startEgressProxy: async () => ({ url: 'http://127.0.0.1:9', close: async () => {}, stats: () => ({ allowed: 0, denied: [] }) }) },
     './ai-run-target.js': { resolveAiGeneratedDir: () => undefined, resolveExistingAiTarget: () => null },
+    '../ai/core/staged-repair.js': {}, '../ai/core/repair-verification-target.js': {}, '../ai/core/repair-publication.js': {},
     '../ai/core/policy.js': { readSelfHealPolicy: () => ({}) }, '../lib/locator-promotion.js': {}, './ai-analysis.js': {}, '../lib/storageRoots.js': {}, '../lib/workflow-execution-policy.js': policy, '../lib/workflow-http.js': {}, '../lib/crypto.js': {}, '../testmind/service.js': {}, '@testmind/core/framework': {}, '../lib/git-url.js': {},
   });
   await callback({ data: { runId: 'completed', payload: { projectId: 'project', workflowRunId: 'parent' } } });

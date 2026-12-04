@@ -3,6 +3,7 @@ import { repositoryEvidence } from "./repository-evidence.js";
 // (coverage, execution history, defects), API Testing inventory, and repository sources;
 // writes through applyApplicationModelMerge (CAS) so concurrent writers never clobber facts.
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { prisma } from "../prisma.js";
 import { getApplicationBrainSnapshot } from "./application-brain-query.js";
@@ -20,6 +21,7 @@ import {
   type Recommendation,
   type CoverageSummary,
 } from "./app-knowledge.js";
+import { independentRouteClaims } from "./route-evidence.js";
 
 export async function loadKnowledgeInputs(projectId: string): Promise<KnowledgeInputs> {
   const snapshot = await getApplicationBrainSnapshot(projectId);
@@ -53,7 +55,8 @@ export async function loadKnowledgeInputs(projectId: string): Promise<KnowledgeI
     : [];
   const allTitles = await prisma.testCase.findMany({ where: { projectId, status: { not: "archived" } }, select: { title: true }, take: 500 });
   return {
-    testRouteClaims: routeClaimsFromTitles(allTitles.map((t) => t.title)),
+    // Seeds only: QE-generated titles are excluded so a phantom route cannot re-seed itself.
+    testRouteClaims: independentRouteClaims(allTitles.map((t) => t.title)),
     store: snapshot.store,
     coverage: snapshot.coverage.map((c) => ({ routeHint: c.routeHint, testCaseId: c.testCaseId, lastResultStatus: c.lastResultStatus, lastRunAt: c.lastRunAt })),
     qaFailures,
@@ -141,8 +144,55 @@ export function resolveLocalRepository(targetRepo: string): string | null {
   return process.env.TM_LOCAL_REPO_ROOT?.trim() ? path.resolve(process.env.TM_LOCAL_REPO_ROOT) : path.resolve(process.cwd(), "..", "..");
 }
 
-export async function recordDeclaredRoutes(projectId: string, declared: DeclaredRoutes) {
-  await applyApplicationModelMerge(projectId, (store) => ({ ...normalizeApplicationModel(store), declared }));
+export class UnverifiedRepositoryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnverifiedRepositoryError";
+  }
+}
+
+/** Stable content fingerprint of an inspection (routes + test files), independent of timestamps. */
+export function declaredFingerprint(d: Pick<DeclaredRoutes, "uiRoutes" | "apiRoutes" | "testFiles">): string {
+  const body = JSON.stringify([
+    d.uiRoutes.map((r) => `${r.path}@${r.file}`).sort(),
+    d.apiRoutes.map((r) => `${r.method} ${r.path}@${r.file}`).sort(),
+    [...d.testFiles].sort(),
+  ]);
+  return createHash("sha1").update(body).digest("hex");
+}
+
+/**
+ * Pure merge of a verified inspection into the store's declared block. Throws for anything not
+ * verified for exactly this project (defense in depth behind verifyRepositoryForProject).
+ * Identical re-inspection of the same repository is a no-op; a different bound repository
+ * replaces the block and keeps a bounded summary of the one it replaced.
+ */
+export function mergeDeclaredRoutes(store: ApplicationModelStore, projectId: string, declared: DeclaredRoutes): { store: ApplicationModelStore; outcome: "recorded" | "unchanged" } {
+  if (declared.verification?.status !== "verified" || declared.projectId !== projectId || !declared.identityKey) {
+    throw new UnverifiedRepositoryError(`Refusing to record declared routes for project ${projectId}: the repository is not verified as bound to this project`);
+  }
+  const fingerprint = declared.fingerprint ?? declaredFingerprint(declared);
+  const prior = store.declared;
+  if (prior?.identityKey === declared.identityKey && prior.projectId === projectId && prior.fingerprint === fingerprint && prior.verification?.status === "verified") {
+    return { store, outcome: "unchanged" };
+  }
+  const history = [
+    ...(prior?.identityKey && prior.verification?.status === "verified" && prior.projectId === projectId
+      ? [{ identityKey: prior.identityKey, inspectedAt: prior.inspectedAt, uiRouteCount: prior.uiRoutes.length, apiRouteCount: prior.apiRoutes.length }]
+      : []),
+    ...(prior?.history ?? []),
+  ].slice(0, 5);
+  return { store: { ...store, declared: { ...declared, fingerprint, ...(history.length ? { history } : {}) } }, outcome: "recorded" };
+}
+
+export async function recordDeclaredRoutes(projectId: string, declared: DeclaredRoutes): Promise<"recorded" | "unchanged"> {
+  let outcome: "recorded" | "unchanged" = "unchanged";
+  await applyApplicationModelMerge(projectId, (store) => {
+    const merged = mergeDeclaredRoutes(normalizeApplicationModel(store), projectId, declared);
+    outcome = merged.outcome;
+    return merged.store;
+  });
+  return outcome;
 }
 
 /** B3: everything the planner needs, from the Brain + existing inventory (bounded). */

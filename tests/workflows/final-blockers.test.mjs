@@ -9,7 +9,15 @@ const analysis = loadTs('apps/api/src/lib/workflow-evidence.ts');
 const evidence = message => ({ id: 'failure', kind: 'assertion', runId: 'run', caseId: 'case', failureClass: 'failed', message });
 
 test('missing generated actions fail explicitly and provide case-bound automation evidence', async () => {
-  for (const kind of ['fill', 'click', 'upload', 'expect-visible']) {
+  // A field that names an observable identifier is resolved at RUN time instead (never skipped): it
+  // either fills the field or fails with LOCATOR_RESOLUTION_FAILED, classified as automation-failure.
+  const fill = generator.emitSpecFile('/', [{ id: 'case', name: 'Required action', steps: [{ kind: 'fill', selector: '#fixture-control', value: 'private-input-canary' }] }], { locatorStore: {} });
+  const fillCall = fill.match(/findFirstWorkingLocator\(page, \{ candidates: (\[.+?\]) \}\);\s*const locator = resolvedLocator\.locator;\s*await locator\.fill\(/);
+  assert.ok(fillCall, 'Missing fill must resolve at run time, not be silently skipped');
+  assert.equal(fillCall[1].includes('private-input-canary'), false);
+  const runtime = JSON.stringify({ code: 'LOCATOR_RESOLUTION_FAILED', attemptedSelectors: JSON.parse(fillCall[1]), selectedSelector: null, selectedIndex: -1 });
+  assert.equal(analysis.analyzeWorkflowEvidence([evidence(`Error: ${runtime}`)]).verdict, 'automation-failure');
+  for (const kind of ['click', 'upload', 'expect-visible']) {
     const source = generator.emitSpecFile('/', [{ id: 'case', name: 'Required action', steps: [{ kind, selector: '#fixture-control', value: 'private-input-canary', path: 'fixture.txt' }] }], { locatorStore: {} });
     const statement = source.match(/await Promise\.reject\(new Error\((.+)\)\);/);
     assert.ok(statement, `Missing ${kind} must not be silently skipped`);

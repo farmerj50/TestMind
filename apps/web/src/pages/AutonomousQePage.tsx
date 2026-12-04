@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
 import { useApi } from "../lib/api";
@@ -33,6 +33,7 @@ type RunDetail = {
 
 const INPUT_LABELS: Record<InputKind, string> = { app_url: "Application URL", page: "Single page", user_story: "User story", repository: "Repository" };
 const STAGE_LABELS: Record<string, string> = { input: "Input", discovery: "Discovery", plan: "Plan", generate: "Generate", execute: "Execute", repair: "Repair", review: "Review" };
+const STALE_AFTER_MIN = 15;
 const TERMINAL = new Set(["succeeded", "failed", "canceled", "partial", "unverified", "blocked"]);
 
 const TONE: Record<string, string> = {
@@ -40,7 +41,7 @@ const TONE: Record<string, string> = {
   failed: "bg-rose-100 text-rose-700", blocked: "bg-orange-100 text-orange-800", canceled: "bg-slate-200 text-slate-700",
   running: "bg-blue-100 text-blue-700", queued: "bg-slate-100 text-slate-600", paused: "bg-violet-100 text-violet-700",
   awaitingApproval: "bg-violet-100 text-violet-700", pending: "bg-slate-100 text-slate-500", skipped: "bg-slate-100 text-slate-400",
-  passed: "bg-emerald-100 text-emerald-800",
+  passed: "bg-emerald-100 text-emerald-800", observed: "bg-sky-100 text-sky-800",
 };
 const DOT: Record<string, string> = {
   succeeded: "bg-emerald-500", partial: "bg-amber-500", unverified: "bg-amber-500", failed: "bg-rose-500", blocked: "bg-orange-500",
@@ -65,6 +66,8 @@ export default function AutonomousQePage() {
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
 
   // Unified run form: application URL (+ optional objective, credentials and repository).
   const [appUrl, setAppUrl] = useState("");
@@ -94,16 +97,22 @@ export default function AutonomousQePage() {
 
   const loadRuns = useCallback(() => {
     if (!projectId) return;
-    apiFetch<{ runs: RunListItem[] }>(`/operator/qe/runs?projectId=${encodeURIComponent(projectId)}`).then((d) => setRuns(d.runs)).catch(() => {});
+    apiFetch<{ runs: RunListItem[] }>(`/operator/qe/runs?projectId=${encodeURIComponent(projectId)}`).then((d) => { setRuns(d.runs); setRunsError(null); })
+      .catch((e) => setRunsError(`Could not refresh runs: ${e instanceof Error ? e.message : String(e)}`));
   }, [apiFetch, projectId]);
 
+  // Responses for a run that is no longer selected (slow earlier request) are discarded.
+  const selectedRunId = useRef(runId);
+  selectedRunId.current = runId;
   const loadDetail = useCallback(() => {
     if (!runId) { setDetail(null); return; }
-    apiFetch<RunDetail>(`/operator/qe/runs/${runId}`).then(setDetail).catch((e) => setError(String(e)));
+    apiFetch<RunDetail>(`/operator/qe/runs/${runId}`)
+      .then((d) => { if (selectedRunId.current !== runId) return; setDetail(d); setDetailError(null); })
+      .catch((e) => { if (selectedRunId.current !== runId) return; setDetailError(`Could not load run ${runId}: ${e instanceof Error ? e.message : String(e)}`); });
   }, [apiFetch, runId]);
 
   useEffect(() => { loadRuns(); }, [loadRuns]);
-  useEffect(() => { loadDetail(); }, [loadDetail]);
+  useEffect(() => { setDetail((d) => (d && d.run.id === runId ? d : null)); setDetailError(null); loadDetail(); }, [loadDetail, runId]);
   const live = detail ? !TERMINAL.has(detail.run.status) : false;
   useEffect(() => {
     const t = setInterval(() => { loadRuns(); if (live) loadDetail(); }, 3000);
@@ -299,7 +308,8 @@ export default function AutonomousQePage() {
           {/* Runs */}
           <section className="rounded-lg border bg-white p-4 space-y-2">
             <h2 className="text-base font-semibold text-slate-800">Recent runs</h2>
-            {runs.length === 0 && <p className="text-sm text-slate-500">No autonomous runs for this project yet.</p>}
+            {runsError && <p className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-900">{runsError} - showing the last loaded list; retrying.</p>}
+            {runs.length === 0 && !runsError && <p className="text-sm text-slate-500">No autonomous runs for this project yet.</p>}
             {runs.map((r) => (
               <button key={r.id} onClick={() => navigate(`/operator/qe/${r.id}`)}
                 className={`w-full rounded-md border px-3 py-2 text-left ${r.id === runId ? "border-blue-500 ring-1 ring-blue-500" : "hover:bg-slate-50"}`}>
@@ -317,10 +327,16 @@ export default function AutonomousQePage() {
         </div>
 
         <div className="xl:col-span-2">
+          {detailError && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
+              <span>{detailError}{detail ? " - showing the last loaded state." : ""}</span>
+              <button onClick={loadDetail} className="rounded border border-rose-300 px-2 py-0.5 text-xs">Retry</button>
+            </div>
+          )}
           {detail ? (
             <RunDetailView detail={detail} onControl={control} onApproval={resolveApproval} apiFetch={apiFetch} onRefresh={loadDetail} />
           ) : (
-            <div className="rounded-lg border border-dashed bg-white p-10 text-center text-sm text-slate-500">Select a run, or start one, to follow it stage by stage.</div>
+            <div className="rounded-lg border border-dashed bg-white p-10 text-center text-sm text-slate-500">{runId && !detailError ? "Loading run…" : "Select a run, or start one, to follow it stage by stage."}</div>
           )}
         </div>
       </div>
@@ -342,6 +358,11 @@ export function RunDetailView({ detail, onControl, onApproval, apiFetch, onRefre
   const [open, setOpen] = useState<string | null>(null);
   const active = stages.find((s) => s.outcome === "running" || s.outcome === "awaitingApproval");
   const expanded = open ?? active?.stage ?? null;
+  const lastActivity = Math.max(...[run.createdAt, run.startedAt, run.context?.checkpointSavedAt, ...stages.flatMap((s) => [s.startedAt, s.finishedAt, s.checkpointSavedAt])]
+    .filter(Boolean).map((t) => new Date(t as string).getTime()));
+  const idleMin = Number.isFinite(lastActivity) ? Math.floor((Date.now() - lastActivity) / 60000) : 0;
+  const waitingOnPerson = run.status === "paused" || pending.length > 0 || active?.outcome === "awaitingApproval";
+  const stale = !terminal && !waitingOnPerson && idleMin >= STALE_AFTER_MIN;
 
   return (
     <section className="rounded-lg border bg-white p-4 space-y-4">
@@ -365,6 +386,11 @@ export function RunDetailView({ detail, onControl, onApproval, apiFetch, onRefre
         </div>
       </div>
 
+      {stale && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          No recorded progress for {idleMin} min{run.status === "queued" ? " (still queued - no worker has picked it up)" : ""}. The run may be stalled or a worker may be down; worker and queue health are not visible on this page.
+        </div>
+      )}
       {qe.inputKind === "user_story" && (
         <details className="rounded-md border bg-slate-50 p-2 text-sm"><summary className="cursor-pointer text-slate-700">User story</summary><pre className="mt-1 whitespace-pre-wrap text-xs text-slate-700">{qe.input}</pre></details>
       )}
@@ -654,9 +680,28 @@ function GenerationPanel({ meta, suite }: { meta: any; suite?: any }) {
   );
 }
 
+// Scenario states from the backend coverage model (qe-coverage ScenarioState). Display only.
+const SCENARIO_STATE: Record<string, { tone: string; label: string; title: string }> = {
+  passed: { tone: "passed", label: "verified", title: "Test passed and verifies the scenario" },
+  observed: { tone: "observed", label: "observed (weak)", title: "Passed, but the check is weak and does not verify the behaviour" },
+  failed: { tone: "failed", label: "failed", title: "Test ran and failed" },
+  blocked: { tone: "blocked", label: "blocked", title: "Could not be tested (e.g. needs credentials)" },
+  unimplemented: { tone: "blocked", label: "not generated", title: "No test was generated for this scenario" },
+  existing: { tone: "pending", label: "not run", title: "Covered by an existing test that did not run here" },
+  generated: { tone: "pending", label: "not run", title: "Generated but no result was recorded" },
+  not_run: { tone: "skipped", label: "not run", title: "Not run" },
+  skipped: { tone: "skipped", label: "skipped", title: "Skipped" },
+};
+function ScenarioBadge({ status }: { status: string }) {
+  const s = SCENARIO_STATE[status] ?? { tone: "pending", label: status, title: status };
+  return <span title={s.title} className={`inline-block rounded px-1.5 py-0.5 text-xs font-medium ${TONE[s.tone] ?? TONE.pending}`}>{s.label}</span>;
+}
+
 function ScenarioOutcomes({ meta }: { meta: any }) {
   const rows: any[] = meta.scenarioOutcomes ?? [];
-  const tone = (st: string) => (st === "passed" ? "passed" : st === "not_run" ? "skipped" : st === "skipped" ? "skipped" : "failed");
+  // blockedScenarios is a subset of scenarioOutcomes in current runs; older runs may list extra ones.
+  const listed = new Set(rows.map((r) => r.scenarioId));
+  const extraBlocked: any[] = (meta.blockedScenarios ?? []).filter((b: any) => !listed.has(b.scenarioId));
   return (
     <div className="text-xs">
       <div className="mb-1 font-semibold uppercase text-slate-500">Scenario outcomes ({meta.phase === "full-suite-verification" ? "re-verification" : "initial run"})</div>
@@ -664,14 +709,15 @@ function ScenarioOutcomes({ meta }: { meta: any }) {
         <table className="w-full"><tbody>
           {rows.map((r) => (
             <tr key={r.scenarioId} className="border-b last:border-0 align-top">
-              <td className="px-2 py-1"><Badge value={tone(r.status)} /> <span className="text-slate-400">{r.status === "not_run" ? "not run" : ""}</span></td>
+              <td className="whitespace-nowrap px-2 py-1"><ScenarioBadge status={r.status} /></td>
               <td className="px-2 py-1">{r.title}
                 {(r.scenarioId || r.spec || r.testResultId) && <div className="mt-0.5 font-mono text-[11px] text-slate-400">scenario {r.scenarioId}{r.spec ? ` · ${r.spec}` : ""}{r.testResultId ? ` · result ${r.testResultId}` : ""}</div>}
-                {r.message && r.status !== "passed" && <div className="mt-0.5 line-clamp-2 font-mono text-[11px] text-rose-700">{r.message}</div>}
+                {r.message && r.status !== "passed" && <div className={`mt-0.5 line-clamp-2 font-mono text-[11px] ${r.status === "failed" ? "text-rose-700" : "text-slate-500"}`}>{r.message}</div>}
+                {r.runId && <a className="mt-0.5 inline-block text-blue-600 hover:underline" href={`/test-runs/${r.runId}`} target="_blank" rel="noreferrer">Evidence →</a>}
               </td>
             </tr>
           ))}
-          {(meta.blockedScenarios ?? []).map((b: any) => (
+          {extraBlocked.map((b: any) => (
             <tr key={`b${b.scenarioId}`} className="border-b last:border-0 align-top"><td className="px-2 py-1"><Badge value="blocked" /></td><td className="px-2 py-1 text-slate-500">{b.title} - {b.reason}</td></tr>
           ))}
         </tbody></table>

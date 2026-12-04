@@ -10,12 +10,21 @@ import {
 import { useLocation } from "react-router-dom";
 import { useApi } from "../lib/api";
 
+// Structured evidence returned by /copilot/chat (built server-side from read-only tool results).
+export type CopilotCard =
+  | { type: "notice"; level: "warning" | "error"; title: string; message: string }
+  | { type: "job_summary" | "generated_tests" | "failure_groups" | "run_results" | "recent_jobs"; data: any };
+
+export type CopilotFocus = { kind: "operator_job" | "test_run"; id: string; projectId?: string | null };
+
 export type Message = {
   id: string;
   role: "user" | "assistant";
   content: string;
   isStreaming?: boolean;
   timestamp: number;
+  cards?: CopilotCard[];
+  toolsUsed?: string[];
 };
 
 export type CopilotStats = {
@@ -30,6 +39,8 @@ type State = {
   isStreaming: boolean;
   stats: CopilotStats | null;
   isViewerOnly: boolean;
+  // The job/run resolved by the previous answer, so follow-ups stay bound to it.
+  focus: CopilotFocus | null;
 };
 
 type Action =
@@ -41,7 +52,10 @@ type Action =
   | { type: "FINISH_STREAM" }
   | { type: "CLEAR" }
   | { type: "SET_STATS"; stats: CopilotStats }
-  | { type: "SET_VIEWER_ONLY"; isViewerOnly: boolean };
+  | { type: "SET_VIEWER_ONLY"; isViewerOnly: boolean }
+  | { type: "SET_CARDS"; cards: CopilotCard[] }
+  | { type: "SET_TOOLS"; tools: string[] }
+  | { type: "SET_FOCUS"; focus: CopilotFocus | null };
 
 function reducer(state: State, action: Action): State {
   switch (action.type) {
@@ -69,7 +83,17 @@ function reducer(state: State, action: Action): State {
       return { ...state, messages: msgs, isStreaming: false };
     }
     case "CLEAR":
-      return { ...state, messages: [] };
+      return { ...state, messages: [], focus: null };
+    case "SET_CARDS":
+    case "SET_TOOLS": {
+      const msgs = [...state.messages];
+      const last = msgs[msgs.length - 1];
+      if (!last || last.role !== "assistant") return state;
+      msgs[msgs.length - 1] = action.type === "SET_CARDS" ? { ...last, cards: action.cards } : { ...last, toolsUsed: action.tools };
+      return { ...state, messages: msgs };
+    }
+    case "SET_FOCUS":
+      return { ...state, focus: action.focus };
     case "SET_STATS":
       return { ...state, stats: action.stats };
     case "SET_VIEWER_ONLY":
@@ -91,6 +115,7 @@ type CopilotContextValue = {
   clear: () => void;
   currentRoute: string;
   isViewerOnly: boolean;
+  focus: CopilotFocus | null;
 };
 
 const CopilotContext = createContext<CopilotContextValue | null>(null);
@@ -100,6 +125,15 @@ function extractProjectId(pathname: string): string | undefined {
   return m?.[1];
 }
 
+// The record on screen is a focus hint only; the server re-authorizes every ID.
+function focusFromRoute(pathname: string): CopilotFocus | null {
+  const qe = pathname.match(/^\/operator\/qe\/(c[a-z0-9]{24})(?:[/?#]|$)/);
+  if (qe) return { kind: "operator_job", id: qe[1] };
+  const run = pathname.match(/^\/test-runs\/(c[a-z0-9]{24})(?:[/?#]|$)/);
+  if (run) return { kind: "test_run", id: run[1] };
+  return null;
+}
+
 export function CopilotProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, {
     isOpen: false,
@@ -107,6 +141,7 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
     isStreaming: false,
     stats: null,
     isViewerOnly: false,
+    focus: null,
   });
   const { apiFetch, apiFetchRaw } = useApi();
   const location = useLocation();
@@ -218,7 +253,7 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
         const res = await apiFetchRaw("/copilot/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-          body: JSON.stringify({ messages: history, context: { route, projectId } }),
+          body: JSON.stringify({ messages: history, context: { route, projectId, focus: state.focus ?? focusFromRoute(route) } }),
         });
 
         const reader = res.body!.getReader();
@@ -242,6 +277,9 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
             try {
               const parsed = JSON.parse(raw);
               if (parsed.delta) dispatch({ type: "APPEND_DELTA", delta: parsed.delta });
+              if (Array.isArray(parsed.cards)) dispatch({ type: "SET_CARDS", cards: parsed.cards });
+              if (Array.isArray(parsed.tools)) dispatch({ type: "SET_TOOLS", tools: parsed.tools });
+              if ("focus" in parsed) dispatch({ type: "SET_FOCUS", focus: parsed.focus ?? null });
               if (parsed.error) {
                 dispatch({ type: "APPEND_DELTA", delta: `\n\n_Error: ${parsed.error}_` });
                 dispatch({ type: "FINISH_STREAM" });
@@ -260,7 +298,7 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
         streamingRef.current = false;
       }
     },
-    [apiFetchRaw, location.pathname, state.messages]
+    [apiFetchRaw, location.pathname, state.messages, state.focus]
   );
 
   return (

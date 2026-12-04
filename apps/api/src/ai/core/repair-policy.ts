@@ -171,6 +171,90 @@ export function classifyFailureContext(input: {
   return [...classes];
 }
 
+// ── Repairability: decide BEFORE any repair whether editing the test is the right fix ─────────
+
+export type RepairabilityKind =
+  | "missing_dependency"   // a local module the test imports is absent (e.g. ./fixtures)
+  | "invalid_import"       // a module or export the test relies on does not exist / is not callable
+  | "generation_defect"    // the spec itself cannot compile/load (syntax, undefined identifiers)
+  | "auth_or_environment"  // the environment failed or rejected the session
+  | "locator"              // the page did not match the test's element expectations
+  | "product_defect"       // the app answered with a different value than the test asserts
+  | "unknown";
+
+export type Repairability = { kind: RepairabilityKind; repairable: boolean; reason: string; modules: string[] };
+
+const NOT_REPAIRABLE_REASON: Record<Exclude<RepairabilityKind, "locator" | "unknown">, string> = {
+  missing_dependency: "A module the test imports is missing. Restore it at its source (re-sync the suite from its generated source); editing the test would only hide the missing dependency.",
+  invalid_import: "An import does not provide what the test uses. This is a suite/generator defect - the test logic must not be rewritten to work around it.",
+  generation_defect: "The spec cannot be loaded (syntax or undefined identifier). Fix the generator or regenerate the spec; escalated for review instead of patching test logic.",
+  auth_or_environment: "The environment failed or rejected the session (network, browser, credentials). Not a test defect - fix the environment and re-run.",
+  product_defect: "The application returned a different value than the test asserts. Assertions are never rewritten to make a test pass; escalated as a suspected product defect.",
+};
+
+/** Classifies a failure for repair routing. Only locator (and unclassified) failures may be patched. */
+export function classifyRepairability(message?: string | null): Repairability {
+  const msg = String(message ?? "");
+  // CommonJS reports the specifier ('./fixtures'); ESM reports the resolved path ('C:\...\qe\fixtures'
+  // or '/abs/qe/fixtures' ... imported from ...). Both name a local file, not a package.
+  const relMods = [...msg.matchAll(/Cannot find module ['"]((?:\.{1,2}[\\/]|\/|[A-Za-z]:[\\/])[^'"]+)['"]/g)].map((m) => m[1]);
+  const preflight = [...msg.matchAll(/imports '(\.{1,2}\/[^']+)'/g)].map((m) => m[1]);
+  const mk = (kind: Exclude<RepairabilityKind, "locator" | "unknown">, modules: string[] = []): Repairability => ({ kind, repairable: false, reason: NOT_REPAIRABLE_REASON[kind], modules: [...new Set(modules)] });
+  if (relMods.length || /Missing test dependency:/.test(msg) || /ERR_MODULE_NOT_FOUND[\s\S]{0,200}['"]\.{1,2}\//.test(msg)) return mk("missing_dependency", [...relMods, ...preflight]);
+  const bare = [...msg.matchAll(/Cannot find (?:module|package) ['"]((?![A-Za-z]:[\\/])[^'"./\\][^'"]*)['"]/g)].map((m) => m[1]);
+  if (bare.length || /does not provide an export named|is not exported by|has no exported member|\(0\s*,\s*_?[\w$]+\.[\w$]+\) is not a function/.test(msg)) return mk("invalid_import", bare);
+  if (/\bSyntaxError\b|\bReferenceError\b|\bTS\d{4}\b|Unexpected token(?![\s\S]{0,40}parsing css selector)|Error: No tests found/i.test(msg)) return mk("generation_defect");
+  if (isInfraError(msg) || /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|net::ERR_|browserType\.launch|Executable doesn't exist|Target (?:page, context or browser )?(?:has been )?closed|\b(?:401|403)\b|Unauthorized|Forbidden/i.test(msg)) return mk("auth_or_environment");
+  const locatorish = /strict mode violation|resolved to \d+ elements?|waiting for (?:locator|selector|getBy)|element\(s\) not found|locator\.\w+: Timeout|Timeout \d+ms exceeded|not visible|not attached|LOCATOR_RESOLUTION_FAILED/i.test(msg);
+  if (locatorish) return { kind: "locator", repairable: true, reason: "Element expectations did not match the page; a locator-only repair may be attempted and must pass verification.", modules: [] };
+  if (/Expected[:\s][\s\S]*Received[:\s]/.test(msg)) return mk("product_defect");
+  return { kind: "unknown", repairable: true, reason: "Unclassified failure; a bounded repair may be attempted and must pass verification.", modules: [] };
+}
+
+/** Public exports of @playwright/test a patch may legitimately re-source a binding to. */
+const PLAYWRIGHT_TEST_EXPORTS = new Set([
+  "test", "expect", "devices", "chromium", "firefox", "webkit", "request", "selectors", "defineConfig", "mergeTests", "mergeExpects",
+  "Page", "Locator", "BrowserContext", "Browser", "APIRequestContext", "APIResponse", "TestInfo", "Request", "Response", "Frame", "FrameLocator", "ElementHandle", "Route", "Download", "ConsoleMessage", "Dialog", "FileChooser", "Keyboard", "Mouse", "PlaywrightTestConfig", "Fixtures",
+]);
+
+type ImportBinding = { module: string; imported: string };
+function importBindings(source: string): Map<string, ImportBinding> {
+  const out = new Map<string, ImportBinding>();
+  const file = ts.createSourceFile("imports.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  for (const st of file.statements) {
+    if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier) || !st.importClause) continue;
+    const module = st.moduleSpecifier.text;
+    const c = st.importClause;
+    if (c.name) out.set(c.name.text, { module, imported: "default" });
+    if (c.namedBindings && ts.isNamespaceImport(c.namedBindings)) out.set(c.namedBindings.name.text, { module, imported: "*" });
+    if (c.namedBindings && ts.isNamedImports(c.namedBindings)) for (const el of c.namedBindings.elements) out.set(el.name.text, { module, imported: (el.propertyName ?? el.name).text });
+  }
+  return out;
+}
+
+/**
+ * A repair may not remove a binding imported from a local module, nor re-source a binding to a
+ * different module - unless the new source is @playwright/test AND it really exports that name.
+ * (Swapping `import { qe, traceScenario } from './fixtures'` for '@playwright/test' "fixed" a
+ * missing-module error by making every binding undefined.)
+ */
+export function validateImportBindings(before: string, after: string): string | null {
+  const was = importBindings(before);
+  const now = importBindings(after);
+  for (const [name, b] of was) {
+    const n = now.get(name);
+    const local = b.module.startsWith("./") || b.module.startsWith("../");
+    if (!n) {
+      if (local) return `Patched spec removed '${name}' imported from local module '${b.module}'; missing dependencies must be restored, not removed.`;
+      continue;
+    }
+    if (n.module === b.module && n.imported === b.imported) continue;
+    if (n.module === "@playwright/test" && PLAYWRIGHT_TEST_EXPORTS.has(n.imported)) continue;
+    return `Patched spec re-sourced '${name}' from '${b.module}' to '${n.module}'${n.module === "@playwright/test" ? ` which does not export '${n.imported}'` : ""}; import substitution is not an allowed repair.`;
+  }
+  return null;
+}
+
 export function redactSecrets(value: string): string {
   if (!value) return value;
   const redactions: Array<[RegExp, string]> = [
@@ -370,6 +454,9 @@ export function validatePatchedSpec(
 
   const intentError = validateAssertionIntent(before, cleaned);
   if (intentError) return intentError;
+
+  const bindingError = validateImportBindings(before, cleaned);
+  if (bindingError) return bindingError;
 
   const beforeTitles = extractInlineTestTitles(before);
   const afterTitles = extractInlineTestTitles(cleaned);

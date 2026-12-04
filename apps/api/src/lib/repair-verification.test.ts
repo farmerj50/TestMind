@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { finalizeRepairVerification, isRepairFailed, REPAIR_FAILED, verificationPassed } from "./repair-verification.js";
 
-function fakeDb(rows: Array<{ id: string; status: string; error?: string | null; executionAfter?: unknown }>) {
+function fakeDb(rows: Array<{ id: string; status: string; error?: string | null; executionAfter?: unknown; response?: unknown }>) {
   return {
     rows,
     testHealingAttempt: {
+      async findMany({ where }: any) { return rows.filter(r => where.id.in.includes(r.id) && where.status.in.includes(r.status)); },
       async updateMany({ where, data }: { where: any; data: any }) {
         let count = 0;
         for (const r of rows) {
@@ -53,4 +54,15 @@ test("finalizing never resurrects an attempt that already failed or was skipped"
   assert.equal(db.rows[0].status, "failed");
   assert.equal(db.rows[0].error, "LLM error");
   assert.equal(db.rows[1].status, "skipped");
+});
+
+test('generic reruns cannot finalize staged or review-only proposals', async () => {
+  const db = fakeDb([
+    { id: 'staged', status: 'succeeded', response: { staged: { verificationRunId: 'exact-run' } } },
+    { id: 'review', status: 'needs_review', response: { rerunQueued: false } },
+    { id: 'running', status: 'running' },
+  ]);
+  let rolledBack = false;
+  await finalizeRepairVerification(db, db.rows.map(r => r.id), { passed: 0, failed: 1 }, { rollback: async () => { rolledBack = true; } });
+  assert.deepEqual(db.rows.map(r => r.status), ['succeeded', 'needs_review', 'running']); assert.equal(rolledBack, false);
 });

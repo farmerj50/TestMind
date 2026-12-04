@@ -860,7 +860,7 @@ export async function testRoutes(app: FastifyInstance) {
         projectId,
         adapterId,
         mode: "regular",
-      });
+      }, { kind: "root", actor: { type: "user", id: userId }, origin: "manual" });
     }
 
     return reply.send({ run: withRunContract(req, updatedRun) });

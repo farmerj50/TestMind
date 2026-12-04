@@ -202,6 +202,8 @@ export type PendingLocatorPromotion = {
   selector: string;
   fallbacks: string[];
   matchCount: number | null;
+  /** Set only when the probe verified the element's role and identity, not merely its uniqueness. */
+  semanticVerified?: boolean;
 };
 
 /**
@@ -212,7 +214,8 @@ export type PendingLocatorPromotion = {
  */
 export function selectPromotableEntries(
   attempts: Array<{ id: string; testCaseId: string; fixDetails: unknown }>,
-  passedTestCaseIds: Set<string>
+  passedTestCaseIds: Set<string>,
+  projectId: string
 ): Array<{ healingAttemptId: string; entry: PendingLocatorPromotion }> {
   const out: Array<{ healingAttemptId: string; entry: PendingLocatorPromotion }> = [];
   for (const attempt of attempts) {
@@ -221,6 +224,10 @@ export function selectPromotableEntries(
     if (!Array.isArray(pending)) continue;
     for (const entry of pending as PendingLocatorPromotion[]) {
       if (entry.matchCount !== 1) continue;
+      // Uniqueness alone never promotes: the element's role and identity must have been verified.
+      if (entry.semanticVerified !== true) continue;
+      // A locator learned in one project is never written into another project's shared locators.
+      if (entry.projectId !== projectId) continue;
       out.push({ healingAttemptId: attempt.id, entry });
     }
   }
@@ -267,9 +274,11 @@ export async function promoteVerifiedLiveSelectors(params: {
   rerunId: string;
   projectId: string;
   userId: string;
+  /** Restrict promotion to these attempts (staged repairs promote only the attempt just verified). */
+  onlyAttemptIds?: string[];
 }): Promise<void> {
   const attempts = await prisma.testHealingAttempt.findMany({
-    where: { runId: params.originalRunId, status: "succeeded" },
+    where: { runId: params.originalRunId, status: "succeeded", ...(params.onlyAttemptIds ? { id: { in: params.onlyAttemptIds } } : {}) },
     select: { id: true, testCaseId: true, response: true },
   });
   if (attempts.length === 0) return;
@@ -281,7 +290,10 @@ export async function promoteVerifiedLiveSelectors(params: {
   const passedTestCaseIds = new Set(passedResults.map((r) => r.testCaseId));
   if (passedTestCaseIds.size === 0) return;
 
-  const candidates = attempts.map((a) => ({
+  const candidates = attempts.filter(a => {
+    const staged = (a.response as any)?.staged;
+    return !staged || (staged.outcome === 'published' && staged.verificationRunId === params.rerunId);
+  }).map((a) => ({
     id: a.id,
     testCaseId: a.testCaseId,
     fixDetails: (a.response as any)?.fixDetails,
@@ -300,7 +312,7 @@ export async function promoteVerifiedLiveSelectors(params: {
     }
   }
 
-  const promotable = selectPromotableEntries(candidates, passedTestCaseIds);
+  const promotable = selectPromotableEntries(candidates, passedTestCaseIds, params.projectId);
 
   for (const { healingAttemptId, entry } of promotable) {
     if (await isAlreadyPromoted(params.projectId, entry, healingAttemptId)) {

@@ -43,7 +43,7 @@ function baseContext(overrides: Partial<AiExecutionContext>): AiExecutionContext
   };
 }
 
-test("strict-mode-first rule patches the failing test's own locator, not the unrelated snapshotSignals helper", () => {
+test("strict-mode-first no longer hides ambiguity by picking the first element", () => {
   const failingBlock = [
     'test("Nav links resolve", async ({ page }) => {',
     "  await expect(page.getByRole('link', { name: 'Home' })).toBeVisible();",
@@ -59,20 +59,10 @@ test("strict-mode-first rule patches the failing test's own locator, not the unr
     },
   });
 
-  const result = tryRuleBasedRepair(context);
-  assert.ok(result, "expected the rule to produce a patch");
-  assert.equal(result!.fixDetails?.rule, "strict-mode-first");
-  // The real failing locator must be the one patched.
-  assert.match(
-    result!.patchedSpec,
-    /getByRole\('link', \{ name: 'Home' \}\)\.first\(\)/,
-  );
-  // snapshotSignals must be untouched - no redundant double .first().
-  assert.match(result!.patchedSpec, /page\.locator\('h1'\)\.first\(\)\.innerText\(\)/);
-  assert.doesNotMatch(result!.patchedSpec, /\.first\(\)\.first\(\)/);
+  assert.throws(() => tryRuleBasedRepair(context), /Ambiguous locator requires verified identity/);
 });
 
-test("strict-mode-href rule patches the failing test's own locator, not the unrelated snapshotSignals helper", () => {
+test("strict-mode-href cannot invent target identity from the failure output", () => {
   const failingBlock = [
     'test("Nav links resolve", async ({ page }) => {',
     "  await expect(page.getByRole('link', { name: 'Home' })).toBeVisible();",
@@ -89,14 +79,10 @@ test("strict-mode-href rule patches the failing test's own locator, not the unre
     },
   });
 
-  const result = tryRuleBasedRepair(context);
-  assert.ok(result, "expected the rule to produce a patch");
-  assert.equal(result!.fixDetails?.rule, "strict-mode-href");
-  assert.match(result!.patchedSpec, /page\.locator\('a\[href="\/about"\]'\)\.first\(\)/);
-  assert.match(result!.patchedSpec, /page\.locator\('h1'\)\.first\(\)\.innerText\(\)/);
+  assert.throws(() => tryRuleBasedRepair(context), /Ambiguous locator requires verified identity/);
 });
 
-test("strict-mode rules return null (fall through to Tier 2/3) when the failing test's own block has no matching locator", () => {
+test("strict-mode decline is terminal even when the selected test cannot be found", () => {
   const failingBlock = [
     'test("Nav links resolve", async ({ page }) => {',
     "  await expect(page.getByRole('link', { name: 'Home' })).toBeVisible();",
@@ -113,6 +99,5 @@ test("strict-mode rules return null (fall through to Tier 2/3) when the failing 
     },
   });
 
-  const result = tryRuleBasedRepair(context);
-  assert.equal(result, null);
+  assert.throws(() => tryRuleBasedRepair(context), /Ambiguous locator requires verified identity/);
 });

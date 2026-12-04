@@ -1,12 +1,11 @@
 // Shared functional API execution and assertions, used by the existing worker.
 
-import { request } from "undici";
-
 import { prisma } from "../prisma.js";
 import { validateJsonSchema, redactWorkflowValue } from '@testmind/core/workflow';
 import { workflowHttpRequest } from '../lib/workflow-http.js';
 import { authorizedWorkflowContext, claimWorkflowChildRun, watchWorkflowExecution } from '../lib/workflow-execution-policy.js';
 import type { ApiTestRunPayload } from "./queue.js";
+import { standaloneApiRequest } from './api-test-http.js';
 
 // ── Assertion types ──────────────────────────────────────────────────────────
 
@@ -114,6 +113,32 @@ function substituteObj(obj: Record<string, string>, vars: Record<string, string>
 
 const SENSITIVE_HEADERS = /^(authorization|cookie|set-cookie|proxy-authorization|x-api-key|api-key)$/i;
 
+// Environment variables have no secret/non-secret type; conservatively protect every value.
+// Also protect literal request credentials and cookie values reflected without their names.
+function collectSecretValues(value: unknown, secrets: string[], sensitive = false): void {
+  if (typeof value === 'string') {
+    if (sensitive && value) {
+      secrets.push(value);
+      for (const part of value.split(';')) {
+        const at = part.indexOf('=');
+        if (at >= 0 && part.slice(at + 1).trim()) secrets.push(part.slice(at + 1).trim());
+      }
+    }
+  } else if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) {
+      collectSecretValues(child, secrets, sensitive || /authorization|cookie|password|secret|token|api[-_]?key/i.test(key));
+    }
+  }
+}
+
+function sanitizedPreview(raw: string, secrets: string[]): string {
+  let value: unknown = raw;
+  try { value = JSON.parse(raw); } catch { /* preserve plain text */ }
+  const sanitized = redactWorkflowValue(value, secrets);
+  // Redact BEFORE truncation, including credentials straddling the preview boundary.
+  return (typeof sanitized === 'string' ? sanitized : JSON.stringify(sanitized)).slice(0, 2000);
+}
+
 function redactHeaders(headers: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
@@ -138,6 +163,9 @@ export async function runApiTests(payload: ApiTestRunPayload): Promise<void> {
   });
   if (!collection) throw new Error(`ApiCollection ${collectionId} not found`);
   if (collection.projectId !== payload.projectId || run.collectionId !== collectionId) throw new Error('API collection is outside the requested project');
+  if (!payload.workflowRunId && collection.environment && collection.environment.projectId !== payload.projectId) {
+    throw new Error('API collection environment is outside the requested project');
+  }
 
   const testCases = await prisma.apiTestCase.findMany({
     where: {
@@ -181,7 +209,10 @@ export async function runApiTests(payload: ApiTestRunPayload): Promise<void> {
     let bodyPreview: string | null = null;
     let assertionResults: AssertionResult[] = [];
     let tcError: string | undefined;
-    let workflowSecretValues: string[] = [];
+    const secretValues: string[] = Object.values(envVars);
+    collectSecretValues(tc.headers, secretValues);
+    collectSecretValues(tc.queryParams, secretValues);
+    try { collectSecretValues(JSON.parse(tc.bodyJson ?? 'null'), secretValues); } catch { /* non-JSON request */ }
 
     try {
       const workflowContext = payload.workflowRunId ? await authorizedWorkflowContext(payload.workflowRunId, payload.projectId) : null;
@@ -192,34 +223,13 @@ export async function runApiTests(payload: ApiTestRunPayload): Promise<void> {
       // Build headers (merge collection-level headers with case-level)
       const rawHeaders = (tc.headers as Record<string, string> | null) ?? {};
       const headers = substituteObj(rawHeaders, envVars);
-      workflowSecretValues = Object.entries(headers).filter(([key]) => SENSITIVE_HEADERS.test(key)).map(([, value]) => value);
+      collectSecretValues(headers, secretValues);
 
       // Inject auth session bearer if set
       if (tc.authSessionId) {
-        if (payload.workflowRunId) throw new Error('This API case requires an auth session that the API executor cannot inject; configure supported request authentication first');
-        const session = await prisma.securityAuthSession.findUnique({
-          where: { id: tc.authSessionId },
-          select: { storagePath: true, status: true },
-        });
-        // Only inject if session is authenticated and has a storage path (token file)
-        // We pass the session id as a label in headers — actual token retrieval
-        // would require reading the storage file, which is project-specific.
-        // For now, mark the test case as needing auth but don't fail the run.
-        if (session?.status !== "authenticated") {
-          tcError = `Auth session ${tc.authSessionId} is not in authenticated state`;
-          tcStatus = "error";
-          errors++;
-          await prisma.apiTestResult.create({
-            data: {
-              runId,
-              testCaseId: tc.id,
-              status: tcStatus,
-              error: tcError,
-              durationMs: 0,
-            },
-          });
-          continue;
-        }
+        // No supported session-to-HTTP credential adapter exists. Do not read another
+        // project's session or pretend that its authenticated status injects a credential.
+        throw new Error('This API case requires an auth session that the API executor cannot inject; configure supported request authentication first');
       }
 
       // Build query params
@@ -236,37 +246,37 @@ export async function runApiTests(payload: ApiTestRunPayload): Promise<void> {
 
       // Execute request
       const method = tc.method.toUpperCase();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), tc.timeoutMs ?? 8000);
-
       const watch = workflowContext ? watchWorkflowExecution(payload.workflowRunId!, payload.projectId) : null;
       const response = workflowContext ? await workflowHttpRequest(finalUrl, {
         method, headers, body: tc.bodyJson ? substitute(tc.bodyJson, envVars) : undefined,
         timeoutMs: Math.min(tc.timeoutMs ?? 8000, 120000), environment: workflowContext.environment, signal: watch!.signal,
-      }).then(value => ({ statusCode: value.status, headers: value.headers, body: { text: async () => typeof value.body === 'string' ? value.body : JSON.stringify(value.body) } })).finally(() => { clearTimeout(timer); watch!.stop(); }) : await request(finalUrl, {
+      }).then(value => ({ statusCode: value.status, headers: value.headers, body: { text: async () => typeof value.body === 'string' ? value.body : JSON.stringify(value.body) } })).finally(() => watch!.stop()) : await standaloneApiRequest(finalUrl, {
         method,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
         body: tc.bodyJson ? substitute(tc.bodyJson, envVars) : undefined,
-        signal: controller.signal as any,
-      }).finally(() => clearTimeout(timer));
+        timeoutMs: Math.min(tc.timeoutMs ?? 8000, 120000),
+        environment: collection.environment ? { baseUrl: substitute(collection.environment.baseUrl, envVars) } : null,
+      });
 
       durationMs = Date.now() - tcStart;
       statusCode = response.statusCode;
 
       // Read body
-      const rawBody = await response.body.text().catch(() => "");
-      bodyPreview = rawBody.slice(0, 2000);
+      const rawBody = await response.body.text();
 
       // Normalize response headers (redact sensitive values)
       const rawRespHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(response.headers)) {
         rawRespHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join("; ") : (v ?? "");
       }
-      responseHeaders = redactHeaders(rawRespHeaders);
+      collectSecretValues(rawRespHeaders, secretValues);
+      responseHeaders = rawRespHeaders;
 
       // Parse body for assertions
       let parsedBody: unknown = rawBody;
       try { parsedBody = JSON.parse(rawBody); } catch { /* not JSON */ }
+      collectSecretValues(parsedBody, secretValues);
+      bodyPreview = sanitizedPreview(rawBody, secretValues);
 
       // Evaluate assertions
       const assertions = Array.isArray(tc.assertions) ? (tc.assertions as Assertion[]) : [];
@@ -300,10 +310,10 @@ export async function runApiTests(payload: ApiTestRunPayload): Promise<void> {
         status: tcStatus,
         statusCode: statusCode ?? null,
         durationMs,
-        responseHeaders: Object.keys(responseHeaders).length > 0 ? (payload.workflowRunId ? redactWorkflowValue(responseHeaders, workflowSecretValues) : responseHeaders) : undefined,
-        bodyPreview: payload.workflowRunId && bodyPreview ? JSON.stringify(redactWorkflowValue((() => { try { return JSON.parse(bodyPreview); } catch { return bodyPreview; } })(), workflowSecretValues)).slice(0, 2000) : bodyPreview,
-        assertionResults: assertionResults.length > 0 ? (payload.workflowRunId ? redactWorkflowValue(assertionResults, workflowSecretValues) : assertionResults) as any : undefined,
-        error: tcError ? (payload.workflowRunId ? redactWorkflowValue(tcError, workflowSecretValues) : tcError) : null,
+        responseHeaders: Object.keys(responseHeaders).length > 0 ? redactWorkflowValue(redactHeaders(responseHeaders), secretValues) : undefined,
+        bodyPreview,
+        assertionResults: assertionResults.length > 0 ? redactWorkflowValue(assertionResults, secretValues) as any : undefined,
+        error: tcError ? redactWorkflowValue(tcError, secretValues) : null,
       },
     });
   }

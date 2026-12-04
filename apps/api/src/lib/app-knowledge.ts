@@ -40,6 +40,8 @@ export type CrawlScan = {
   fields?: Array<{ name?: string; label?: string; placeholder?: string; type?: string }>;
   forms?: Array<{ fields: Array<{ name?: string; label?: string; placeholder?: string; type?: string }> }>;
   controls?: Array<{ label?: string; selector?: string }>;
+  /** Same-origin links the crawler found on the page (absolute URLs or paths). */
+  links?: string[];
 };
 export type CrawlApiCall = { method: string; origin: string; path: string; status: number; route: string };
 
@@ -177,6 +179,26 @@ export type KnowledgeDiff = {
  * pages with forms) with its access state and what was actually seen on it. Crawl-captured APIs
  * merge without touching spec-imported APIs: only crawl-sourced APIs accrue misses.
  */
+/** Same-origin routes a scanned page links to (bounded), or undefined when the scan has no link data. */
+function scanLinkRoutes(scan: CrawlScan, self: string): string[] | undefined {
+  if (!Array.isArray(scan.links)) return undefined;
+  let origin: string | null = null;
+  try { origin = new URL(scan.finalUrl ?? scan.url).origin; } catch { /* path-only scan */ }
+  const out = new Set<string>();
+  for (const raw of scan.links) {
+    if (typeof raw !== "string" || !raw) continue;
+    let route: string;
+    try {
+      const u = new URL(raw, origin ?? "http://same.origin");
+      if (origin && u.origin !== origin) continue;
+      route = normalizeRouteHint(u.pathname || "/");
+    } catch { continue; }
+    if (route !== self) out.add(route);
+    if (out.size >= 100) break;
+  }
+  return [...out].sort();
+}
+
 export function computeCrawlKnowledgeUpdate(
   store: ApplicationModelStore,
   input: { scans: CrawlScan[]; apiCalls: CrawlApiCall[]; thirdPartyHosts?: Record<string, number>; redirects?: Array<{ url: string; finalUrl: string; status: number }>; observedAt: string; runId?: string },
@@ -190,11 +212,13 @@ export function computeCrawlKnowledgeUpdate(
     const access = classifyPageAccess(scan, observedAt, runId);
     const observed = observePage(scan, observedAt, runId);
     const prior = pages[route];
+    // In-app navigation is first-hand evidence that the linked routes exist (route-evidence.ts).
+    const linksTo = scanLinkRoutes(scan, route);
     if (!prior) {
-      pages[route] = { routeHint: route, forms: [], signature: computePageSignature([]), firstSeenAt: observedAt, lastSeenAt: observedAt, lastChangedAt: observedAt, consecutiveMisses: 0, access, observed };
+      pages[route] = { routeHint: route, forms: [], signature: computePageSignature([]), firstSeenAt: observedAt, lastSeenAt: observedAt, lastChangedAt: observedAt, consecutiveMisses: 0, access, observed, ...(linksTo ? { linksTo } : {}) };
       diff.newPages.push(route);
     } else {
-      pages[route] = { ...prior, lastSeenAt: observedAt, consecutiveMisses: 0, access, observed };
+      pages[route] = { ...prior, lastSeenAt: observedAt, consecutiveMisses: 0, access, observed, ...(linksTo ? { linksTo } : {}) };
     }
     if ((prior?.access?.state ?? null) !== access.state) diff.accessChanges.push({ route, from: prior?.access?.state ?? null, to: access.state });
     if (access.state === "auth_required") diff.authRequired.push(route);

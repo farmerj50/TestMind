@@ -81,7 +81,7 @@ export class AgentOrchestrator {
       mode: ctx.mode ?? "regular",
       file: ctx.file,
       timeoutMs: 12 * 60 * 1000,
-    });
+    }, { kind: "child", rootType: "operator_job", rootId: jobId });
 
     const finished = await this.pollRun(run.id, RUN_TIMEOUT_MS);
     const summary = await this.getRunSummary(run.id);
@@ -137,7 +137,7 @@ export class AgentOrchestrator {
       mode: ctx.mode ?? "regular",
       file: ctx.file,
       timeoutMs: 12 * 60 * 1000,
-    });
+    }, { kind: "child", rootType: "operator_job", rootId: job.id });
     await this.pollRun(retestRun.id, RUN_TIMEOUT_MS);
     const retestSummary = await this.getRunSummary(retestRun.id);
     const retestTimeMs = Date.now() - retestStart;

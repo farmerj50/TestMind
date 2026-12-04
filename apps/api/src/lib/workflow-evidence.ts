@@ -11,9 +11,12 @@ export function analyzeWorkflowEvidence(evidence: WorkflowEvidence[]) {
     let missingGeneratedAction = false;
     try {
       const diagnostic = JSON.parse((failure.message ?? '').replace(/^Error:\s*/, ''));
-      missingGeneratedAction = diagnostic.code === 'GENERATED_LOCATOR_MISSING' &&
+      missingGeneratedAction = (diagnostic.code === 'GENERATED_LOCATOR_MISSING' &&
         ['fill', 'click', 'upload', 'expect-visible'].includes(diagnostic.action) &&
-        typeof diagnostic.locator === 'string' && diagnostic.locator.length > 0;
+        typeof diagnostic.locator === 'string' && diagnostic.locator.length > 0) ||
+        // Run-time resolution: none of the observed candidates was present (same class as
+        // Playwright's "element(s) not found").
+        (diagnostic.code === 'LOCATOR_RESOLUTION_FAILED' && Array.isArray(diagnostic.attemptedSelectors) && diagnostic.attemptedSelectors.length > 0);
     } catch { /* Generic assertion text remains insufficient evidence. */ }
     const automation = missingGeneratedAction || /strict mode violation|invalid selector|syntaxerror|locator.*(not found|resolved to 0)/.test(messages);
     const serverError = related.some(e => ['api-response', 'network'].includes(e.kind) && (e.status ?? 0) >= 500);

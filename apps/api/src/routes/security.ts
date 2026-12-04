@@ -473,7 +473,7 @@ export default async function securityRoutes(app: FastifyInstance) {
         complianceFrameworks: testSetup.complianceFrameworks,
         openSourceToolIds,
         apiSpecId: body.apiSpecId,
-      });
+      }, { kind: "root", actor: { type: "user", id: userId }, origin: "manual" });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       await prisma.securityScanJob

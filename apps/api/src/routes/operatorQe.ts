@@ -9,7 +9,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma.js";
 import { redis } from "../runner/redis.js";
 import { enqueueOperatorJob, runQueue } from "../runner/queue.js";
-import { validateUrl } from "../lib/safe-fetch.js";
+import { checkTestTarget } from "../lib/outbound-policy.js";
 import { GENERATED_ROOT } from "../lib/storageRoots.js";
 import { validatedEnv } from "../config/env.js";
 import { requiresExternalRepoConfirmation } from "./devAgent.js";
@@ -20,6 +20,7 @@ import { storeRunCredentials, authorizeRunRepository, parseGitHubRepo, ownerGitH
 import { appCodeFixEnabled } from "../lib/qe-codefix.js";
 import { getOctokitForProject } from "../runner/github-writeback.js";
 import { getCodeFixProposal } from "../lib/qe-codefix-store.js";
+import { canAccessOperatorJob, serviceJobOversightWhere } from "../lib/authz/job-access.js";
 import { createPrProposal, publishPrProposal, refreshPrProposal, cancelPrProposal, getPrProposalView, loadPrProposal, PrPublicationError, type PrSource } from "../lib/pr-publication-store.js";
 
 const MAX_ARTIFACT_BYTES = 512 * 1024;
@@ -56,12 +57,12 @@ function requireUser(req: any, reply: any): string | null {
 async function loadOwnedQeJob(req: any, reply: any) {
   const userId = requireUser(req, reply);
   if (!userId) return null;
-  const job = await prisma.operatorJob.findUnique({ where: { id: req.params.id }, include: { project: { select: { ownerId: true, name: true } } } });
+  const job = await prisma.operatorJob.findUnique({ where: { id: req.params.id }, include: { project: { select: { ownerId: true, name: true, orgId: true } } } });
   if (!job || !qeContextOf(job.contextJson)) {
     reply.code(404).send({ error: "Autonomous QE run not found" });
     return null;
   }
-  if (job.requestedBy !== userId || job.project.ownerId !== userId) {
+  if (!(await canAccessOperatorJob(userId, job, "qe"))) {
     reply.code(403).send({ error: "Forbidden" });
     return null;
   }
@@ -192,7 +193,7 @@ export default async function operatorQeRoutes(app: FastifyInstance) {
     if (!userId) return;
     const { projectId } = (req.query ?? {}) as { projectId?: string };
     const jobs = await prisma.operatorJob.findMany({
-      where: { requestedBy: userId, type: "qa", ...(projectId ? { projectId } : {}), contextJson: { path: ["autonomous"], equals: true } },
+      where: { OR: [{ requestedBy: userId }, serviceJobOversightWhere(userId)], type: "qa", ...(projectId ? { projectId } : {}), contextJson: { path: ["autonomous"], equals: true } },
       orderBy: { createdAt: "desc" },
       take: 50,
       select: { id: true, projectId: true, status: true, objective: true, contextJson: true, createdAt: true, finishedAt: true, error: true },
@@ -281,8 +282,9 @@ export default async function operatorQeRoutes(app: FastifyInstance) {
     const p = await loadPrProposal(req.params.pid);
     if (!p) { reply.code(404).send({ error: "Proposal not found" }); return null; }
     const project = await prisma.project.findUnique({ where: { id: p.projectId }, select: { ownerId: true } });
-    const opJob = await prisma.operatorJob.findUnique({ where: { id: p.jobId }, select: { requestedBy: true } });
-    if (project?.ownerId !== userId || (opJob && opJob.requestedBy !== userId)) { reply.code(403).send({ error: "Forbidden" }); return null; }
+    const opJob = await prisma.operatorJob.findUnique({ where: { id: p.jobId }, select: { requestedBy: true, actorType: true } });
+    // Service-started runs have no human requester: the project owner keeps oversight of their proposals.
+    if (project?.ownerId !== userId || (opJob && opJob.actorType !== "service" && opJob.requestedBy !== userId)) { reply.code(403).send({ error: "Forbidden" }); return null; }
     return { p, userId };
   };
   const prAction = (fn: (id: string, actor: string) => Promise<unknown>) => async (req: any, reply: any) => {
@@ -324,6 +326,47 @@ export default async function operatorQeRoutes(app: FastifyInstance) {
     if (!result.canceled) return reply.code(409).send({ error: `Cannot cancel a run that is ${job.status}` });
     return reply.send({ ok: true, status: "canceled", stoppedTestRuns: result.stoppedRunIds });
   });
+}
+
+/**
+ * The OperatorJob data for an Autonomous QE run - shared by the UI route (createQeRun) and the
+ * /v1 service layer so both create byte-identical job contexts. Requester/attribution is added
+ * by the caller (a human requestedBy, or a service principal's actorType/actorId).
+ */
+export function buildQeJobData(input: {
+  projectId: string; inputKind: string; input: string; baseUrl?: string; targetRepo?: string; environmentId?: string;
+  planReview?: boolean; maxPages?: number; credentialRef?: CredentialRef; runCredentialKeys?: string[];
+  repository?: { url: string; branch: string }; repositoryWarning?: string;
+  codeFix?: { targetRepo: string; testCommand?: string; budgetUsd?: number; maxIterations?: number };
+  requestedVia?: Record<string, unknown>;
+}) {
+  const label = input.inputKind === "user_story" ? input.input.split("\n")[0].slice(0, 120) : input.input.slice(0, 200);
+  const { baseUrl, targetRepo, codeFix } = input;
+  return {
+    projectId: input.projectId,
+    type: "qa" as const,
+    objective: `Autonomous QE (${input.inputKind}): ${label}`,
+    environmentId: input.environmentId ?? null,
+    contextJson: {
+      autonomous: true,
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(input.environmentId ? { environmentId: input.environmentId } : {}),
+      ...(input.requestedVia ? { requestedVia: input.requestedVia } : {}),
+      qe: {
+        inputKind: input.inputKind,
+        input: input.input,
+        ...(baseUrl ? { baseUrl } : {}),
+        ...(targetRepo ? { targetRepo } : {}),
+        planReview: input.planReview === true,
+        ...(input.maxPages ? { maxPages: input.maxPages } : {}),
+        ...(input.credentialRef ? { credentialRef: input.credentialRef } : {}),
+        ...(input.runCredentialKeys ? { runCredentialKeys: input.runCredentialKeys } : {}),
+        ...(input.repository ? { repository: input.repository } : {}),
+        ...(input.repositoryWarning ? { repositoryWarning: input.repositoryWarning } : {}),
+        ...(codeFix ? { codeFix: { targetRepo: codeFix.targetRepo, ...(codeFix.testCommand ? { testCommand: codeFix.testCommand } : {}), ...(codeFix.budgetUsd ? { budgetUsd: codeFix.budgetUsd } : {}), ...(codeFix.maxIterations ? { maxIterations: codeFix.maxIterations } : {}) } } : {}),
+      },
+    } as Prisma.InputJsonValue,
+  };
 }
 
 export async function createQeRun(bodyInput: unknown, userId: string, reply: any) {
@@ -383,42 +426,24 @@ export async function createQeRun(bodyInput: unknown, userId: string, reply: any
     }
     if (baseUrl) {
       try {
-        await validateUrl(baseUrl);
+        await checkTestTarget(baseUrl);
       } catch (err: any) {
         return reply.code(400).send({ error: `Target URL rejected: ${err?.message ?? String(err)}` });
       }
     }
 
-    const label = body.inputKind === "user_story" ? body.input.split("\n")[0].slice(0, 120) : body.input.slice(0, 200);
     const runCreds = body.runCredentials ? await storeRunCredentials(body.projectId, body.runCredentials as { email: string; password: string; loginPath?: string }) : null;
     const credentialRef = runCreds?.ref ?? body.credentials;
     let job;
     try {
     job = await prisma.operatorJob.create({
       data: {
-        projectId: body.projectId,
-        type: "qa",
-        objective: `Autonomous QE (${body.inputKind}): ${label}`,
+        ...buildQeJobData({
+          projectId: body.projectId, inputKind: body.inputKind, input: body.input, baseUrl, targetRepo, environmentId: body.environmentId,
+          planReview: body.planReview, maxPages: body.maxPages, credentialRef: credentialRef as CredentialRef | undefined, runCredentialKeys: runCreds?.keys,
+          repository, repositoryWarning, codeFix: body.codeFix && !repositoryWarning ? body.codeFix as any : undefined,
+        }),
         requestedBy: userId,
-        environmentId: body.environmentId ?? null,
-        contextJson: {
-          autonomous: true,
-          ...(baseUrl ? { baseUrl } : {}),
-          ...(body.environmentId ? { environmentId: body.environmentId } : {}),
-          qe: {
-            inputKind: body.inputKind,
-            input: body.input,
-            ...(baseUrl ? { baseUrl } : {}),
-            ...(targetRepo ? { targetRepo } : {}),
-            planReview: body.planReview === true,
-            ...(body.maxPages ? { maxPages: body.maxPages } : {}),
-            ...(credentialRef ? { credentialRef } : {}),
-            ...(runCreds ? { runCredentialKeys: runCreds.keys } : {}),
-            ...(repository ? { repository } : {}),
-            ...(repositoryWarning ? { repositoryWarning } : {}),
-            ...(body.codeFix && !repositoryWarning ? { codeFix: { targetRepo: body.codeFix.targetRepo, ...(body.codeFix.testCommand ? { testCommand: body.codeFix.testCommand } : {}), ...(body.codeFix.budgetUsd ? { budgetUsd: body.codeFix.budgetUsd } : {}), ...(body.codeFix.maxIterations ? { maxIterations: body.codeFix.maxIterations } : {}) } } : {}),
-          },
-        } as Prisma.InputJsonValue,
       },
     });
     } catch (err) {
@@ -426,6 +451,6 @@ export async function createQeRun(bodyInput: unknown, userId: string, reply: any
       if (runCreds) await prisma.projectSecret.deleteMany({ where: { projectId: body.projectId, key: { in: runCreds.keys } } }).catch(() => {});
       throw err;
     }
-    await enqueueOperatorJob(job.id);
+    await enqueueOperatorJob(job.id, { kind: "root", actor: { type: "user", id: userId }, origin: "autonomous" });
     return reply.code(201).send({ pipeline: "qe", autonomousQeUrl: `/operator/qe/${job.id}`, run: { id: job.id, status: job.status } });
 }

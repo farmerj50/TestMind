@@ -1,0 +1,47 @@
+# TestMind quality gate - GitHub Actions reference workflow.
+# Copy to .github/workflows/testmind.yml in YOUR repository (TestMind never edits your pipelines).
+#
+# Required repository secret:   TESTMIND_API_KEY   (service-principal key: tm_<prefix>_<secret>)
+# Required repository variables: TESTMIND_API_URL (e.g. https://testmind.example.com/v1),
+#                                TESTMIND_PROJECT_ID, TESTMIND_SUITE_ID (optional)
+# CLI package: the CLI is not published yet. Set TESTMIND_CLI_PACKAGE to your internal registry
+# name or a tarball URL built with `npm pack` in packages/sdk.
+name: testmind-quality-gate
+on:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: testmind-${{ github.ref }}
+  cancel-in-progress: true   # GitHub sends SIGTERM -> the CLI cancels the remote execution
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install TestMind CLI
+        run: npm install -g "${TESTMIND_CLI_PACKAGE:-@testmind/sdk@0.1.0}"
+        env:
+          TESTMIND_CLI_PACKAGE: ${{ vars.TESTMIND_CLI_PACKAGE }}
+      - name: Run TestMind and enforce the quality gate
+        env:
+          TESTMIND_API_KEY: ${{ secrets.TESTMIND_API_KEY }}
+          TESTMIND_API_URL: ${{ vars.TESTMIND_API_URL }}
+        # GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT make a re-run of this step reuse the same execution.
+        run: >
+          testmind run
+          --project "${{ vars.TESTMIND_PROJECT_ID }}"
+          --suite "${{ vars.TESTMIND_SUITE_ID }}"
+          --gate "passRate>=95,failed<=0,total>=1"
+          --timeout 40m
+          --junit reports/testmind-junit.xml
+          --json reports/testmind-results.json
+          --artifacts-dir reports/evidence
+      - name: Upload TestMind reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testmind-reports
+          path: reports/

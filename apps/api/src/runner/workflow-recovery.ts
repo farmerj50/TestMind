@@ -7,7 +7,7 @@ export async function recoverWorkflowDispatches() {
   const runs = await prisma.workflowRun.findMany({ where: { status: { in: ['queued', 'running'] }, operatorJobId: { not: null }, version: { is: { snapshotJson: { path: ['workflowType'], equals: 'graph' } } } }, take: 100, orderBy: { createdAt: 'asc' } });
   for (const run of runs) {
     const job = await operatorQueue.getJob(run.operatorJobId!);
-    if (!job) await enqueueOperatorJob(run.operatorJobId!, { durable: true });
+    if (!job) await enqueueOperatorJob(run.operatorJobId!, { kind: "resume" }, { durable: true });
     else if (await job.getState() === 'failed') await job.retry();
   }
 }

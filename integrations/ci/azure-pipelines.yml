@@ -1,0 +1,42 @@
+# TestMind quality gate - Azure DevOps reference pipeline.
+# Secret pipeline variable: TESTMIND_API_KEY (Azure does not expose secrets to scripts unless mapped).
+# Variables: TESTMIND_API_URL, TESTMIND_PROJECT_ID, TESTMIND_SUITE_ID, TESTMIND_CLI_PACKAGE.
+trigger: none
+pr:
+  - main
+pool:
+  vmImage: ubuntu-latest
+variables:
+  TESTMIND_GATE: "passRate>=95,failed<=0,total>=1"
+jobs:
+  - job: testmind
+    timeoutInMinutes: 45
+    steps:
+      - task: NodeTool@0
+        inputs:
+          versionSpec: "20.x"
+      - script: npm install -g "${TESTMIND_CLI_PACKAGE:-@testmind/sdk@0.1.0}"
+        displayName: Install TestMind CLI
+      - script: >
+          testmind run
+          --project "$(TESTMIND_PROJECT_ID)"
+          --suite "$(TESTMIND_SUITE_ID)"
+          --gate "$(TESTMIND_GATE)"
+          --timeout 40m
+          --junit reports/testmind-junit.xml
+          --json reports/testmind-results.json
+          --artifacts-dir reports/evidence
+        displayName: Run TestMind and enforce the quality gate
+        env:
+          TESTMIND_API_KEY: $(TESTMIND_API_KEY)
+          TESTMIND_API_URL: $(TESTMIND_API_URL)
+      - task: PublishTestResults@2
+        condition: always()
+        inputs:
+          testResultsFormat: JUnit
+          testResultsFiles: reports/testmind-junit.xml
+      - task: PublishBuildArtifacts@1
+        condition: always()
+        inputs:
+          PathtoPublish: reports
+          ArtifactName: testmind-reports

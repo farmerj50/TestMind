@@ -134,7 +134,7 @@ type Run = {
     id: string;
     testResultId?: string | null;
     testCaseId?: string | null;
-    status: "queued" | "running" | "succeeded" | "failed" | "skipped";
+    status: "queued" | "running" | "succeeded" | "failed" | "skipped" | "needs_review";
     attempt?: number;
   summary?: string | null;
   error?: string | null;
@@ -961,6 +961,8 @@ const parsedSummary = useMemo(() => {
 
 
     if (rerunsInProgress) return "Self-heal reruns are still running.";
+    if (healingAttempts.some((a) => a.status === "needs_review"))
+      return "A repair was proposed but is held for review; it has not been verified or published.";
 
 
 
@@ -1870,7 +1872,7 @@ const fetchMissingLocators = useCallback(
 
 
 
-      {loading && !run && <div>Loading�</div>}
+      {loading && !run && <div>Loading…</div>}
 
 
 
@@ -1987,6 +1989,14 @@ const fetchMissingLocators = useCallback(
 
 
                 <div>Skipped: {parsedSummary.skipped ?? 0}</div>
+
+                {parsedSummary.failureKind && (
+                  <div>
+                    Failure type: {parsedSummary.failureKind === "infrastructure"
+                      ? "Runner setup / infrastructure"
+                      : "Test assertion"}
+                  </div>
+                )}
 
 
 
@@ -2119,7 +2129,7 @@ const fetchMissingLocators = useCallback(
                                 </span>
                               )}
                             </div>
-                            <StatusBadge status={attempt.status as any} />
+                            <StatusBadge status={attempt.status} />
                           </div>
                           {attempt.summary && (
                             <div className="mt-1 text-xs text-slate-600">{attempt.summary}</div>
@@ -2691,7 +2701,7 @@ const fetchMissingLocators = useCallback(
 
 
 
-                            {state?.loading ? "Saving?" : state?.success ? "Saved" : "Add to Global nav"}
+                            {state?.loading ? "Saving…" : state?.success ? "Saved" : "Add to Global nav"}
 
                           </Button>
 

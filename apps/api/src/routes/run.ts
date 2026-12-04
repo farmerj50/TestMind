@@ -24,6 +24,9 @@ import { parseResults, ParsedCase } from "../runner/result-parsers.js";
 import type { LocatorBucket } from "../testmind/runtime/locator-store.js";
 import { scheduleSelfHealingForRun, scheduleSelfHealingForTarget } from "../runner/self-heal.js";
 import { enqueueAllureGenerate, enqueueRun, runQueue } from "../runner/queue.js";
+import { admitAndPublish } from "../lib/licensing/admission.js";
+import { EntitlementError } from "../lib/licensing/mode.js";
+import { recordExecutionDenial } from "../lib/execution-attribution.js";
 import {
   analyzeFailure,
   generateAnalyzeDocument,
@@ -39,6 +42,18 @@ import { sendRunNotifications } from "../notifications/runNotifications.js";
 import { isLikelyGitRepoUrl } from "../lib/git-url.js";
 import { finalizeLatestTestState } from "../runner/finalize-latest-test-state.js";
 import { requireRunOwner } from "../lib/run-access.js";
+import {
+  assertNoEscapingSymlinks,
+  assertSafeExecutionPath,
+  authorizedExistingDirectories,
+  canUserExecuteProject,
+  generatedSuiteBelongsToProject,
+  prepareExecutionCopyDestination,
+  resolveExistingExecutionFile,
+  suiteBelongsToProject,
+  UnsafeExecutionPathError,
+  type HumanProjectRole,
+} from "../lib/authz/execution-boundary.js";
 
 // Minimal, workspace-aware dependency installer
 // replace your installDeps with this
@@ -318,10 +333,10 @@ const RunBody = z.object({
   mode: z.enum(["regular", "ai"]).optional(),
   adapterId: z.enum(FRAMEWORK_IDS).optional(),
   baseUrl: z.string().url().optional(), // optional override
-  suiteId: z.string().optional(), // spec suite to link edits back to
-  file: z.string().optional(),   // relative path to spec to run
-  specPath: z.string().optional(), // alias used by agent UI
-  files: z.array(z.string()).optional(), // multiple specs
+  suiteId: z.string().trim().min(1).optional(), // spec suite to link edits back to
+  file: z.string().min(1).optional(),   // relative path to spec to run
+  specPath: z.string().min(1).optional(), // alias used by agent UI
+  files: z.array(z.string().min(1)).optional(), // multiple specs
   grep: z.string().optional(),   // test title to match
   headful: z.boolean().optional(),
   livePreview: z.boolean().optional(),
@@ -839,8 +854,33 @@ export default async function runRoutes(app: FastifyInstance) {
         404
       );
     }
-    if (project.ownerId !== userId) {
+    let organizationRole: HumanProjectRole | null = null;
+    if (project.ownerId !== userId && project.orgId) {
+      organizationRole = (
+        await prisma.organizationMember.findUnique({
+          where: { orgId_userId: { orgId: project.orgId, userId } },
+          select: { role: true },
+        })
+      )?.role ?? null;
+    }
+    if (!canUserExecuteProject(userId, project, organizationRole)) {
+      await recordExecutionDenial({
+        orgId: project.orgId,
+        actor: { type: "user", id: userId },
+        projectId: project.id,
+        origin: "manual",
+        reason: "project_access_denied",
+      }).catch(() => {});
       return reply.code(403).send({ error: "Forbidden" });
+    }
+
+    try {
+      for (const selectedPath of adapterHintPaths) assertSafeExecutionPath(selectedPath);
+    } catch (err) {
+      if (err instanceof UnsafeExecutionPathError) {
+        return sendError(reply, err.code, err.message, 400);
+      }
+      throw err;
     }
 
     // Fall back to the project's repoUrl when it's an app URL (not a git repo) and no
@@ -879,13 +919,41 @@ export default async function runRoutes(app: FastifyInstance) {
       // malformed effectiveBaseUrl — fall through with no cookie injection
     }
 
-    const curatedSuite =
-      suiteId
-        ? await prisma.curatedSuite.findUnique({
-            where: { id: suiteId },
-            select: { rootRel: true, projectId: true },
-          })
-        : null;
+    const generatedSuiteSelected = generatedSuiteBelongsToProject(suiteId, adapterId, project.ownerId);
+    const curatedSuite = suiteId && !generatedSuiteSelected
+      ? await prisma.curatedSuite.findUnique({
+          where: { id: suiteId },
+          select: { rootRel: true, projectId: true },
+        })
+      : null;
+    if (suiteId && !generatedSuiteSelected && !suiteBelongsToProject(curatedSuite, project.id)) {
+      await recordExecutionDenial({
+        orgId: project.orgId,
+        actor: { type: "user", id: userId },
+        projectId: project.id,
+        origin: "manual",
+        reason: "suite_project_mismatch",
+      }).catch(() => {});
+      return sendError(reply, "SUITE_NOT_FOUND", "Suite was not found for this project", 404);
+    }
+
+    const suiteRootCandidates = curatedSuite
+      ? [
+          path.resolve(CURATED_ROOT, suiteId!),
+          path.resolve(LEGACY_CURATED_ROOT, suiteId!),
+          path.resolve(CURATED_ROOT, curatedSuite.rootRel),
+          path.resolve(LEGACY_CURATED_ROOT, curatedSuite.rootRel),
+        ]
+      : [];
+    const authorizedSuiteRoots = curatedSuite
+      ? await authorizedExistingDirectories(
+          [CURATED_ROOT, LEGACY_CURATED_ROOT],
+          suiteRootCandidates,
+        )
+      : [];
+    if (curatedSuite && authorizedSuiteRoots.length === 0) {
+      return sendError(reply, "SUITE_NOT_FOUND", "Suite files were not found for this project", 404);
+    }
 
     if (!mode) {
       const pathHints = [
@@ -1016,6 +1084,16 @@ export default async function runRoutes(app: FastifyInstance) {
         paramsJson: runParams,
       },
     });
+    // In-process execution goes through the same licensing admission gate as queued work.
+    try {
+      await admitAndPublish({ sourceType: "test_run", sourceId: run.id, metering: { kind: "root", actor: { type: "user", id: userId }, origin: "manual" } }, null);
+    } catch (err) {
+      if (err instanceof EntitlementError) {
+        await prisma.testRun.update({ where: { id: run.id }, data: { status: TestRunStatus.failed, finishedAt: new Date(), error: `[${err.code}] ${err.message}` } });
+        return reply.code(403).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
     const cancelKey = cancelKeyForRun(run.id);
     await redis.del(cancelKey).catch(() => {});
     const abortController = new AbortController();
@@ -1143,6 +1221,18 @@ export default async function runRoutes(app: FastifyInstance) {
         const adapter = getFrameworkDefinition(adapterId).id;
         const userSuffix = project.ownerId ? `${adapter}-${project.ownerId}` : adapter;
         const generatedOnly = getFrameworkDefinition(adapterId).previewMode === "gherkin" || aiMode || !hasRepoUrl;
+        const projectCuratedRoots = await authorizedExistingDirectories(
+          [CURATED_ROOT, LEGACY_CURATED_ROOT],
+          [
+            path.resolve(CURATED_ROOT, project.id),
+            path.resolve(LEGACY_CURATED_ROOT, project.id),
+            path.resolve(CURATED_ROOT, agentSuiteId(project.id)),
+            path.resolve(LEGACY_CURATED_ROOT, agentSuiteId(project.id)),
+            path.resolve(CURATED_ROOT, `project-${project.id}`),
+            path.resolve(LEGACY_CURATED_ROOT, `project-${project.id}`),
+          ],
+        );
+        const selectableCuratedRoots = curatedSuite ? authorizedSuiteRoots : projectCuratedRoots;
 
         const resolveGeneratedSpecsDir = () => {
           const cwdRoot = process.cwd();
@@ -1164,14 +1254,14 @@ export default async function runRoutes(app: FastifyInstance) {
           const tried: string[] = [];
           const found: {
             projectScoped: string | null;
-            userScoped: string | null;
             adapterProject: string | null;
-            adapterScoped: string | null;
+            userRecordingsProject: string | null;
+            adapterRecordingsProject: string | null;
           } = {
             projectScoped: null,
-            userScoped: null,
             adapterProject: null,
-            adapterScoped: null,
+            userRecordingsProject: null,
+            adapterRecordingsProject: null,
           };
 
           for (const root of candidates) {
@@ -1179,24 +1269,28 @@ export default async function runRoutes(app: FastifyInstance) {
             tried.push(projectScoped);
             if (!found.projectScoped && fsSync.existsSync(projectScoped)) found.projectScoped = projectScoped;
 
-            const userScoped = path.join(root, userSuffix);
-            tried.push(userScoped);
-            if (!found.userScoped && fsSync.existsSync(userScoped)) found.userScoped = userScoped;
-
             const adapterProject = path.join(root, adapter, project.id);
             tried.push(adapterProject);
             if (!found.adapterProject && fsSync.existsSync(adapterProject)) found.adapterProject = adapterProject;
 
-            const adapterScoped = path.join(root, adapter);
-            tried.push(adapterScoped);
-            if (!found.adapterScoped && fsSync.existsSync(adapterScoped)) found.adapterScoped = adapterScoped;
+            const userRecordingsProject = path.join(root, userSuffix, "recordings", project.id);
+            tried.push(userRecordingsProject);
+            if (!found.userRecordingsProject && fsSync.existsSync(userRecordingsProject)) {
+              found.userRecordingsProject = userRecordingsProject;
+            }
+
+            const adapterRecordingsProject = path.join(root, adapter, "recordings", project.id);
+            tried.push(adapterRecordingsProject);
+            if (!found.adapterRecordingsProject && fsSync.existsSync(adapterRecordingsProject)) {
+              found.adapterRecordingsProject = adapterRecordingsProject;
+            }
           }
 
           const dir =
             found.projectScoped ??
-            found.userScoped ??
             found.adapterProject ??
-            found.adapterScoped ??
+            found.userRecordingsProject ??
+            found.adapterRecordingsProject ??
             null;
           return { dir, tried };
         };
@@ -1213,13 +1307,9 @@ export default async function runRoutes(app: FastifyInstance) {
             );
             return;
           }
+          await assertNoEscapingSymlinks(genDir);
 
-          // Narrow genDir from user-level to spec-specific subdirectory when possible.
-          // resolveGeneratedSpecsDir() falls back to userScoped when there is no directory matching
-          // project.id under the user suffix (e.g. JusticePath specs generated into a suite-id subdir).
-          // When a specific file is requested and its first path segment is a direct child of genDir,
-          // use that child as genDir so the Playwright testDir is scoped to just that project's specs.
-          // This prevents all mixed user-level specs from polluting the test discovery scope.
+          // A selected nested directory may narrow the already project-bound root further.
           const firstRequestedFile = (
             parsed.data.file ?? parsed.data.specPath ?? parsed.data.files?.[0]
           );
@@ -1777,36 +1867,19 @@ setup("auth storage", async ({ page, baseURL }) => {
           const generatedRoot = process.env.TM_GENERATED_ROOT
             ? path.resolve(process.env.TM_GENERATED_ROOT)
             : null;
-          const generatedUser = generatedRoot ? path.join(generatedRoot, userSuffix) : null;
-          const generatedShared = generatedRoot ? path.join(generatedRoot, adapter) : null;
-          const repoPath = path.join(work, 'apps', 'api', 'testmind-generated', adapter);
-          const repoAlt = path.join(work, 'testmind-generated', adapter);
-          const repoPathUser = path.join(work, 'apps', 'api', 'testmind-generated', userSuffix);
-          const repoAltUser = path.join(work, 'testmind-generated', userSuffix);
-          const webPath  = path.join(work, 'apps', 'web', 'testmind-generated', adapter); // common dev location
-          const webPathUser = path.join(work, 'apps', 'web', 'testmind-generated', userSuffix);
-          const curatedSuitePath =
-            suiteId && fsSync.existsSync(path.join(CURATED_ROOT, suiteId))
-              ? path.join(CURATED_ROOT, suiteId)
-              : suiteId && fsSync.existsSync(path.join(LEGACY_CURATED_ROOT, suiteId))
-                ? path.join(LEGACY_CURATED_ROOT, suiteId)
-                : curatedSuite?.rootRel && fsSync.existsSync(path.join(CURATED_ROOT, curatedSuite.rootRel))
-                  ? path.join(CURATED_ROOT, curatedSuite.rootRel)
-                  : curatedSuite?.rootRel && fsSync.existsSync(path.join(LEGACY_CURATED_ROOT, curatedSuite.rootRel))
-                    ? path.join(LEGACY_CURATED_ROOT, curatedSuite.rootRel)
-                    : null;
-          const curatedPath =
-            curatedSuitePath ??
-            (curatedSuite?.projectId && fsSync.existsSync(path.join(CURATED_ROOT, `project-${curatedSuite.projectId}`))
-              ? path.join(CURATED_ROOT, `project-${curatedSuite.projectId}`)
-              : curatedSuite?.projectId && fsSync.existsSync(path.join(LEGACY_CURATED_ROOT, `project-${curatedSuite.projectId}`))
-                ? path.join(LEGACY_CURATED_ROOT, `project-${curatedSuite.projectId}`)
-                : path.join(CURATED_ROOT, project.id));
+          const generatedUser = generatedRoot ? path.join(generatedRoot, userSuffix, project.id) : null;
+          const generatedShared = generatedRoot ? path.join(generatedRoot, adapter, project.id) : null;
+          const repoPath = path.join(work, 'apps', 'api', 'testmind-generated', adapter, project.id);
+          const repoAlt = path.join(work, 'testmind-generated', adapter, project.id);
+          const repoPathUser = path.join(work, 'apps', 'api', 'testmind-generated', userSuffix, project.id);
+          const repoAltUser = path.join(work, 'testmind-generated', userSuffix, project.id);
+          const webPath  = path.join(work, 'apps', 'web', 'testmind-generated', adapter, project.id); // common dev location
+          const webPathUser = path.join(work, 'apps', 'web', 'testmind-generated', userSuffix, project.id);
+          const curatedPath = selectableCuratedRoots[0] ?? null;
 
           function pickSource(): string | null {
             // Prefer curated edits when present so saved suite changes are run.
-            const curatedExists = fsSync.existsSync(curatedPath);
-            if (curatedExists) return curatedPath;
+            if (curatedPath && fsSync.existsSync(curatedPath)) return curatedPath;
 
             if (generatedUser && fsSync.existsSync(generatedUser)) return generatedUser;
             if (generatedShared && fsSync.existsSync(generatedShared)) return generatedShared;
@@ -1843,6 +1916,7 @@ setup("auth storage", async ({ page, baseURL }) => {
 
           // wipe destination if requested (but don't delete if source==dest)
           const srcPicked = pickSource();
+          if (srcPicked) await assertNoEscapingSymlinks(srcPicked);
           if (srcPicked && srcPicked.includes(userSuffix)) {
             genDest = userGenDest;
             genDestName = userSuffix;
@@ -1985,40 +2059,18 @@ setup("auth storage", async ({ page, baseURL }) => {
             ? parsed.data.files
             : [parsed.data.file, parsed.data.specPath].filter(Boolean as any)) as string[];
 
-        const findByName = async (root: string, needle: string): Promise<string | null> => {
-          try {
-            const stack: string[] = [root];
-            while (stack.length) {
-              const dir = stack.pop() as string;
-              const entries = await fs.readdir(dir, { withFileTypes: true });
-              for (const e of entries) {
-                const full = path.join(dir, e.name);
-                if (e.isDirectory()) stack.push(full);
-                else if (e.isFile() && e.name === needle) return full;
-              }
-            }
-          } catch { /* ignore */ }
-          return null;
-        };
-
-        const legacyBases = [
-          path.join(GENERATED_ROOT, adapter),
-          path.join(work, "testmind-generated", adapter),
-          path.join(work, "apps", "api", "testmind-generated", adapter),
-          path.join(work, "apps", "web", "testmind-generated", adapter),
+        // Legacy generated roots are usable only when their directory name itself binds them to
+        // this project. Broad adapter/user roots are intentionally excluded.
+        const projectGeneratedRoots = [
+          path.join(GENERATED_ROOT, userSuffix, project.id),
+          path.join(GENERATED_ROOT, adapter, project.id),
+          path.join(work, "testmind-generated", userSuffix, project.id),
+          path.join(work, "testmind-generated", adapter, project.id),
+          path.join(work, "apps", "api", "testmind-generated", userSuffix, project.id),
+          path.join(work, "apps", "api", "testmind-generated", adapter, project.id),
+          path.join(work, "apps", "web", "testmind-generated", userSuffix, project.id),
+          path.join(work, "apps", "web", "testmind-generated", adapter, project.id),
         ];
-
-        const ensureFromLegacy = async (relPath: string) => {
-          for (const base of legacyBases) {
-            const candidate = path.join(base, relPath);
-            if (!fsSync.existsSync(candidate)) continue;
-            const dest = path.join(genDest, relPath);
-            await fs.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-            await fs.copyFile(candidate, dest).catch(() => {});
-            return dest;
-          }
-          return null;
-        };
 
         const stripToRel = (value: string) => {
           const posix = value.replace(/\\/g, "/");
@@ -2047,42 +2099,49 @@ setup("auth storage", async ({ page, baseURL }) => {
           return normalized;
         };
 
+        const stripCuratedPrefix = (value: string) => {
+          const normalized = value.replace(/\\/g, "/").replace(/^\.\//, "");
+          const identifiers = [suiteId, curatedSuite?.rootRel].filter(
+            (entry): entry is string => !!entry,
+          );
+          const prefixes = identifiers.flatMap((identifier) => [
+            `${identifier}/`,
+            `testmind-curated/${identifier}/`,
+            `apps/api/testmind-curated/${identifier}/`,
+          ]);
+          for (const prefix of prefixes) {
+            const at = normalized.indexOf(prefix);
+            if (at >= 0) return normalized.slice(at + prefix.length);
+          }
+          return normalized;
+        };
+
         const resolveSelectedPath = async (value: string) => {
           const posix = value.replace(/\\/g, "/");
-          const candidates: string[] = [];
-          const curatedCandidates: string[] = [];
-          if (suiteId) {
-            const direct = path.join(CURATED_ROOT, suiteId);
-            const legacy = path.join(LEGACY_CURATED_ROOT, suiteId);
-            if (fsSync.existsSync(direct)) curatedCandidates.push(path.join(direct, posix));
-            if (fsSync.existsSync(legacy)) curatedCandidates.push(path.join(legacy, posix));
-            if (curatedSuite?.rootRel) {
-              const rootRel = curatedSuite.rootRel.replace(/\\/g, "/");
-              const absCur = path.join(CURATED_ROOT, rootRel, posix);
-              const absLegacy = path.join(LEGACY_CURATED_ROOT, rootRel, posix);
-              curatedCandidates.push(absCur, absLegacy);
-            }
-          }
-          if (path.isAbsolute(value)) candidates.push(value);
-          // Prefer curated paths when a suiteId is provided (edited suites should win).
-          if (curatedCandidates.length) candidates.push(...curatedCandidates);
-
           const stripped = stripProjectPrefix(stripToRel(value));
-          candidates.push(path.join(genDest, stripped));
-          if (!generatedOnly) {
-            candidates.push(path.join(cwd, posix));
-            // Also try relative to repo root (handles apps/api/testmind-curated/... paths
-            // produced when context.ts resolves a curated spec to its full repo-relative path).
-            if (work !== cwd) {
-              candidates.push(path.join(work, posix));
+          const curatedRelative = stripCuratedPrefix(value);
+          const variants = [...new Set([curatedSuite ? curatedRelative : null, stripped, posix].filter((v): v is string => !!v))];
+          const attempts: Array<{ roots: string[]; values: string[] }> = curatedSuite
+            ? [
+                { roots: authorizedSuiteRoots, values: variants },
+                { roots: [genDest], values: variants },
+              ]
+            : [
+                { roots: [genDest], values: [stripped, posix] },
+                { roots: [...projectGeneratedRoots, ...projectCuratedRoots], values: variants },
+                // Repository-relative paths are legitimate, but generated-path aliases must stay
+                // in the project-scoped generated roots above.
+                ...(posix.includes("testmind-generated/")
+                  ? []
+                  : [{ roots: work === cwd ? [work] : [cwd, work], values: [posix] }]),
+              ];
+
+          for (const attempt of attempts) {
+            for (const relative of attempt.values) {
+              const resolved = await resolveExistingExecutionFile(attempt.roots, relative);
+              if (resolved) return resolved;
             }
           }
-
-          for (const candidate of candidates) {
-            if (fsSync.existsSync(candidate)) return candidate;
-          }
-          const legacy = await ensureFromLegacy(stripped);
-          if (legacy) return legacy;
           return null;
         };
 
@@ -2090,13 +2149,6 @@ setup("auth storage", async ({ page, baseURL }) => {
         for (const selectedFile of requestedFiles) {
           if (!selectedFile) continue;
           let resolved = await resolveSelectedPath(selectedFile);
-          if (!resolved) {
-            const basename = path.basename(selectedFile);
-            if (basename) {
-              const foundInGen = await findByName(genDest, basename);
-              if (foundInGen) resolved = foundInGen;
-            }
-          }
           if (!resolved) {
             await fs.writeFile(
               path.join(outDir, "stdout.txt"),
@@ -2114,62 +2166,15 @@ setup("auth storage", async ({ page, baseURL }) => {
               relFromInput && !relFromInput.startsWith("..") && !path.isAbsolute(relFromInput)
                 ? relFromInput
                 : path.basename(normalizedFile);
-            const dest = path.join(genDest, safeRel);
-            const insideGenDest = abs.replace(/\\/g, "/").startsWith(genDest.replace(/\\/g, "/"));
+            const dest = await prepareExecutionCopyDestination(genDest, safeRel);
+            const insideGenDest = await resolveExistingExecutionFile([genDest], safeRel).then(
+              (candidate) => candidate === abs,
+            );
             if (!insideGenDest) {
-              await fs.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-              await fs.copyFile(abs, dest).catch(() => {});
+              await fs.copyFile(abs, dest);
               abs = dest;
               normalizedFile = safeRel.replace(/\\/g, "/");
             }
-          }
-          const curatedSuiteDir = (() => {
-            if (suiteId) {
-              const candidates: string[] = [];
-              candidates.push(path.join(CURATED_ROOT, suiteId));
-              candidates.push(path.join(LEGACY_CURATED_ROOT, suiteId));
-              if (curatedSuite?.rootRel) {
-                candidates.push(path.join(CURATED_ROOT, curatedSuite.rootRel));
-                candidates.push(path.join(LEGACY_CURATED_ROOT, curatedSuite.rootRel));
-              }
-              if (curatedSuite?.projectId) {
-                candidates.push(path.join(CURATED_ROOT, `project-${curatedSuite.projectId}`));
-                candidates.push(path.join(LEGACY_CURATED_ROOT, `project-${curatedSuite.projectId}`));
-              }
-              const found = candidates.find((p) => fsSync.existsSync(p));
-              if (found) return found;
-            }
-            return path.join(CURATED_ROOT, agentSuiteId(project.id));
-          })();
-          const curatedCandidate = path.join(curatedSuiteDir, normalizedFile);
-          try {
-            const exists = await fs.stat(abs).then(() => true).catch(() => false);
-            if (!exists) {
-              if (fsSync.existsSync(curatedCandidate)) {
-                await fs.mkdir(path.dirname(abs), { recursive: true }).catch(() => {});
-                await fs.cp(curatedCandidate, abs, { recursive: false });
-              } else {
-                // search all curated suites for the relative path
-                const suites = fsSync.readdirSync(CURATED_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
-                for (const s of suites) {
-                  const candidate = path.join(CURATED_ROOT, s.name, normalizedFile);
-                  if (fsSync.existsSync(candidate)) {
-                    await fs.mkdir(path.dirname(abs), { recursive: true }).catch(() => {});
-                    await fs.cp(candidate, abs, { recursive: false });
-                    break;
-                  }
-                }
-                // if still missing, try basename match anywhere under curated root
-                const basename = path.basename(normalizedFile);
-                const found = await findByName(CURATED_ROOT, basename);
-                if (found && !fsSync.existsSync(abs)) {
-                  await fs.mkdir(path.dirname(abs), { recursive: true }).catch(() => {});
-                  await fs.cp(found, abs, { recursive: false });
-                }
-              }
-            }
-          } catch {
-            // ignore copy failures
           }
           if (generatedOnly) {
             // Generated-only runs use an explicit testDir; pass absolute file paths so Playwright runs only selected files.
@@ -3286,7 +3291,7 @@ setup("auth storage", async ({ page, baseURL }) => {
       grep,
       mode: effectiveMode,
       livePreview: effectiveLivePreview,
-    });
+    }, { kind: "root", actor: { type: "user", id: auth.userId }, origin: "manual" });
     const aiAction =
       effectiveMode === "ai"
         ? {

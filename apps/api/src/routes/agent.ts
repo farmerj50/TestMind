@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { getAuth } from "@clerk/fastify";
-import { Queue } from "bullmq";
+import { enqueueAgentSession } from "../runner/queue.js";
 import fs from "fs/promises";
 import path from "path";
 import { isProjectOwner } from "../lib/project-access.js";
@@ -110,9 +110,7 @@ const ScenarioBody = z.object({
   tags: z.any().optional(),
 });
 
-const agentQueue = new Queue("agent-sessions", {
-  connection: createQueueRedisConnection("agent-sessions"),
-});
+// The agent-sessions queue lives in runner/queue.ts behind the licensing admission gate.
 
 function registerProjectHelpers(
   app: FastifyInstance,
@@ -254,21 +252,9 @@ export default async function agentRoutes(app: FastifyInstance) {
       where: { id: session.id },
       data: { status: "running" },
     });
-    await agentQueue.add(
-      "start-session",
-      {
-        sessionId: session.id,
-        baseUrl: session.baseUrl,
-        projectId: session.projectId,
-        userId,
-      },
-      {
-        jobId: session.id,
-        attempts: 3,
-        backoff: { type: "fixed", delay: 5000 },
-        removeOnComplete: true,
-        removeOnFail: false,
-      }
+    await enqueueAgentSession(
+      { sessionId: session.id, baseUrl: session.baseUrl, projectId: session.projectId, userId },
+      { kind: "root", actor: { type: "user", id: userId }, origin: "autonomous" }
     );
     const updated = await getAgentSession(userId, session.id);
     return reply.send({ session: updated });
@@ -401,21 +387,9 @@ export default async function agentRoutes(app: FastifyInstance) {
       where: { id: session.id },
       data: { status: "running" },
     });
-    await agentQueue.add(
-      "start-session",
-      {
-        sessionId: session.id,
-        baseUrl: session.baseUrl,
-        projectId: session.projectId,
-        userId,
-      },
-      {
-        jobId: session.id,
-        attempts: 3,
-        backoff: { type: "fixed", delay: 5000 },
-        removeOnComplete: true,
-        removeOnFail: false,
-      }
+    await enqueueAgentSession(
+      { sessionId: session.id, baseUrl: session.baseUrl, projectId: session.projectId, userId },
+      { kind: "root", actor: { type: "user", id: userId }, origin: "autonomous" }
     );
     const updated = await getAgentSession(userId, session.id);
     return reply.send({ session: updated });

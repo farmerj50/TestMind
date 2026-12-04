@@ -1,17 +1,58 @@
 import { Worker } from "bullmq";
 import { prisma } from "../prisma.js";
-import { scheduleQueue, enqueueOperatorJob, type ScheduleTriggerPayload } from "./queue.js";
+import { scheduleQueue, enqueueOperatorJob, registerScheduleTrigger, type ScheduleTriggerPayload } from "./queue.js";
 import { redis } from "./redis.js";
 
+/**
+ * Opt-in periodic usage reconciliation (outbox recovery, settlement, orphan report, counters).
+ * Off unless TM_USAGE_RECONCILE_INTERVAL_MS is set (>= 60000) and licensing is not "off".
+ */
+function startUsageReconciliation() {
+  const every = Number(process.env.TM_USAGE_RECONCILE_INTERVAL_MS ?? 0);
+  if (!Number.isFinite(every) || every < 60_000 || (process.env.TM_LICENSING_MODE ?? "observe") === "off") return;
+  let running = false;
+  setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      const [{ reconcileUsage }, { queuePublisher }] = await Promise.all([import("../lib/licensing/reconcile.js"), import("./queue.js")]);
+      const r = await reconcileUsage({ publisher: queuePublisher });
+      if (r.republished.length || r.abandoned.length || r.orphans.length) console.log(`[usage] reconciled: ${r.republished.length} republished, ${r.abandoned.length} abandoned, ${r.orphans.length} orphan(s) reported`);
+    } catch (err) {
+      console.warn("[usage] reconciliation failed", err);
+    } finally {
+      running = false;
+    }
+  }, every).unref();
+}
+
+/** Opt-in webhook dispatch (emit execution events + deliver due webhooks). Off unless TM_WEBHOOK_DISPATCH_INTERVAL_MS >= 5000. */
+function startWebhookDispatch() {
+  const every = Number(process.env.TM_WEBHOOK_DISPATCH_INTERVAL_MS ?? 0);
+  if (!Number.isFinite(every) || every < 5_000) return;
+  let running = false;
+  setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      const { emitExecutionEvents, deliverDue } = await import("../lib/webhooks/service.js");
+      await emitExecutionEvents();
+      await deliverDue();
+    } catch (err) {
+      console.warn("[webhooks] dispatch failed", err);
+    } finally {
+      running = false;
+    }
+  }, every).unref();
+}
+
 export async function startScheduler(): Promise<void> {
+  startUsageReconciliation();
+  startWebhookDispatch();
   const schedules = await prisma.operatorSchedule.findMany({ where: { enabled: true } });
 
   for (const s of schedules) {
-    await scheduleQueue.add(
-      "scheduled-trigger",
-      { scheduleId: s.id, projectId: s.projectId },
-      { repeat: { pattern: s.cron, tz: s.timezone ?? undefined }, jobId: `sched-${s.id}` }
-    );
+    await registerScheduleTrigger({ scheduleId: s.id, projectId: s.projectId }, { pattern: s.cron, tz: s.timezone ?? undefined });
   }
 
   if (schedules.length) {
@@ -68,7 +109,7 @@ export async function startScheduler(): Promise<void> {
         await prisma.devAgentRun.update({ where: { id: run.id }, data: { operatorJobId: opJob.id } });
 
         await prisma.operatorSchedule.update({ where: { id: scheduleId }, data: { lastRunAt: new Date() } });
-        await enqueueOperatorJob(opJob.id, { durable: true });
+        await enqueueOperatorJob(opJob.id, { kind: "root", actor: { type: "system", id: `schedule:${scheduleId}` }, origin: "schedule" }, { durable: true });
         return;
       }
 
@@ -92,7 +133,7 @@ export async function startScheduler(): Promise<void> {
         data: { lastRunAt: new Date() },
       });
 
-      await enqueueOperatorJob(opJob.id);
+      await enqueueOperatorJob(opJob.id, { kind: "root", actor: { type: "system", id: `schedule:${scheduleId}` }, origin: "schedule" });
     },
     { connection: redis }
   );
@@ -104,11 +145,7 @@ export async function startScheduler(): Promise<void> {
 
 /** Register or update the repeatable entry for a single schedule. */
 export async function registerScheduleJob(scheduleId: string, projectId: string, cron: string, timezone?: string): Promise<void> {
-  await scheduleQueue.add(
-    "scheduled-trigger",
-    { scheduleId, projectId },
-    { repeat: { pattern: cron, tz: timezone ?? undefined }, jobId: `sched-${scheduleId}` }
-  );
+  await registerScheduleTrigger({ scheduleId, projectId }, { pattern: cron, tz: timezone ?? undefined });
 }
 
 /** Remove the repeatable entry for a single schedule. */

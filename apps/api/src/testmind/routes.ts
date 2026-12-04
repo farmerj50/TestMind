@@ -26,6 +26,9 @@ import { GENERATED_ROOT } from "../lib/storageRoots.js";
 import { readExportSource, sourceBundleFiles, assertSourceExportConfidential } from '../lib/source-export.js';
 import { artifactSecurityResponse, artifactIdSafe, projectArtifactSecrets } from '../lib/artifact-service.js';
 import { logicalProjectIdFromGeneratedPath } from './generated-suite-access.js';
+import { planSuiteSync, applySuiteSync, findMissingLocalImports } from './suite-sync.js';
+import { admitAndPublish } from '../lib/licensing/admission.js';
+import { EntitlementError } from '../lib/licensing/mode.js';
 
 type GenerateCommon = {
   repoPath?: string;
@@ -321,8 +324,13 @@ function suiteSyncFileGlobs(adapterId: string) {
       "support/**/*.{js,ts,mjs,cjs}",
     ];
   }
+  // Support modules (qe/fixtures, qe/pages/*.page, helpers) are not listed here: they are copied
+  // as each spec's relative-import closure by planSuiteSync, so nothing a spec imports is missed.
   return ["**/*.spec.{ts,js,mjs,cjs}"];
 }
+
+/** Non-imported files that belong with the specs they describe. */
+const SUITE_SYNC_MANIFEST_GLOBS = ["**/qe/qe-manifest.json"];
 
 function curatedRootCandidates(curatedSuite: CuratedSuiteWithOwner) {
   const candidates: string[] = [];
@@ -731,6 +739,19 @@ export default async function testmindRoutes(app: FastifyInstance): Promise<void
       if (!userId) return reply.code(401).send({ error: "Unauthorized" });
 
       const runId = `run_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      // In-process execution: admitted through the same licensing gate as queued work. Only a
+      // project the caller owns is metered (never charge another org for an unverified projectId).
+      const ownedProject = projectId ? await prisma.project.findFirst({ where: { id: projectId, ownerId: userId }, select: { id: true } }) : null;
+      // A projectId the caller does not own is refused (it also namespaces the output directory).
+      if (projectId && !ownedProject) return reply.code(404).send({ error: "Project not found" });
+      if (ownedProject) {
+        try {
+          await admitAndPublish({ sourceType: "inline_run", sourceId: runId, projectId: ownedProject.id, metering: { kind: "root", actor: { type: "user", id: userId }, origin: "manual" } }, null);
+        } catch (err) {
+          if (err instanceof EntitlementError) return reply.code(403).send({ error: err.message, code: err.code });
+          throw err;
+        }
+      }
       const outRoot = path.join(adapterProjectDir(adapterId, userId, projectId), runId);
       fs.mkdirSync(outRoot, { recursive: true });
 
@@ -1069,46 +1090,23 @@ export default async function testmindRoutes(app: FastifyInstance): Promise<void
         await fs.promises.mkdir(destRoot, { recursive: true });
       }
 
-      const existingSet = new Set<string>();
-      let destHasFiles = false;
-      if (mode === "overwriteMatches" || mode === "addMissing") {
-        const existing = await globby(suiteSyncFileGlobs(adapterId), { cwd: destRoot, dot: false, onlyFiles: true });
-        destHasFiles = existing.length > 0;
-        if (mode === "overwriteMatches") {
-          existing.forEach((f) => existingSet.add(f.replace(/\\/g, "/")));
-        }
-      }
-
-      const files = await globby(suiteSyncFileGlobs(adapterId), { cwd: sourceRoot, dot: false, onlyFiles: true });
-      const copied: string[] = [];
-      const skipped: string[] = [];
-      for (const rel of files) {
-        const relPosix = rel.replace(/\\/g, "/");
-        const src = path.resolve(sourceRoot, rel);
-        const dest = path.resolve(destRoot, rel);
-        ensureWithin(sourceRoot, src);
-        ensureWithin(destRoot, dest);
-
-        const exists = fs.existsSync(dest);
-        if (mode === "overwriteMatches" && destHasFiles && !exists && !existingSet.has(relPosix)) {
-          skipped.push(relPosix);
-          continue;
-        }
-        if (mode === "addMissing" && destHasFiles && exists) {
-          skipped.push(relPosix);
-          continue;
-        }
-
-        await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-        await fs.promises.copyFile(src, dest);
-        copied.push(relPosix);
-      }
+      // Specs plus their relative-import closure (fixtures, page objects, helpers) at the same
+      // relative paths; existing suite edits are only overwritten in an overwriting mode.
+      const plan = await planSuiteSync({ sourceRoot, destRoot, specGlobs: suiteSyncFileGlobs(adapterId), manifestGlobs: SUITE_SYNC_MANIFEST_GLOBS, mode });
+      const copied = await applySuiteSync(plan, sourceRoot, destRoot);
+      const missingAfterSync = await findMissingLocalImports(destRoot);
 
       return reply.send({
         ok: true,
         mode,
         copied,
-        skipped,
+        skipped: plan.skipped.map((s) => s.rel),
+        dependenciesAdded: plan.copy.filter((c) => c.role !== "spec").map((c) => c.rel),
+        conflicts: plan.conflicts,
+        // Imports the generated source itself cannot satisfy, and anything still unresolved in
+        // the suite after syncing - surfaced so a broken suite is never reported as synced.
+        unresolvedInSource: plan.unresolvedInSource,
+        missingDependencies: missingAfterSync,
         suiteId: targetSuite.id,
         suiteName: createdSuite?.name,
         project: createdSuite ? { id: createdSuite.id, name: createdSuite.name, type: "curated", projectId: createdSuite.projectId } : undefined,

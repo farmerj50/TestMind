@@ -36,6 +36,7 @@ function services(options: { repoAvailable?: boolean; owner?: boolean } = {}) {
       if (id.endsWith("/queue.js")) return { enqueueOperatorJob: async (id: string) => queued.push(id) };
       if (id.endsWith("/env.js")) return { validatedEnv: { TM_AUTONOMOUS_QA_ENABLED: true } };
       if (id.endsWith("/safe-fetch.js")) return { validateUrl: async (url: string) => { assert.equal(new URL(url).hostname, "app.example"); } };
+      if (id.endsWith("/outbound-policy.js")) return { checkTestTarget: async (url: string) => { assert.equal(new URL(url).hostname, "app.example"); return { url: new URL(url), exception: null }; } };
       if (id.endsWith("/git-url.js")) return { isLikelyGitRepoUrl: (url: string) => /github/.test(url) };
       if (id.endsWith("/dev-agent-worktree.js")) return { localTestmindRepoPath: () => null, NO_LOCAL_TESTMIND_REPO_MESSAGE: "No local repository" };
       if (id.endsWith("/dev-agent-self-improvement.js")) return { buildInstructionText: async (_mode: string, _project: string, instruction: string) => instruction };

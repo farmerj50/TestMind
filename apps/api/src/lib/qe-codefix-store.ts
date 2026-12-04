@@ -38,7 +38,7 @@ export async function createCodeFixProposal(input: {
     if (!d) return store;
     return { ...store, defects: { ...store.defects, [inv.testCaseId]: { ...d, proposals: [...(d.proposals ?? []), { devAgentRunId: run.id, qeJobId: qeJob.id, createdAt }].slice(-10) } } };
   }).catch(() => {});
-  await enqueueOperatorJob(opJob.id);
+  await enqueueOperatorJob(opJob.id, { kind: "child", rootType: "operator_job", rootId: qeJob.id });
   return { devAgentRunId: run.id, operatorJobId: opJob.id };
 }
 

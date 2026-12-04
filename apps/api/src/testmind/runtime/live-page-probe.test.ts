@@ -45,11 +45,13 @@ test("probeSelectorCandidates resolves a real candidate against a live fixture p
             key: "fields.forgot-email-input",
             kind: "fill",
             candidates: ["#does-not-exist", "[name=\"forgot-email-input\"]", "input"],
+            identity: { tokens: ["forgot-email-input"] },
           },
           {
             key: "buttons.submit",
             kind: "click",
             candidates: ["button[type=\"submit\"]"],
+            identity: { tokens: [], originalSelector: "button[type=\"submit\"]" },
           },
         ],
         { allowPrivateHosts: true, allowHttp: true, navigationTimeoutMs: 5000, perCandidateTimeoutMs: 500, totalBudgetMs: 8000 }
@@ -71,7 +73,7 @@ test("probeSelectorCandidates resolves a real candidate against a live fixture p
   );
 });
 
-test("probeSelectorCandidates reports matchCount > 1 for a non-unique candidate", async () => {
+test("probeSelectorCandidates treats a non-unique candidate as unresolved and records why", async () => {
   await withServer(
     (_req, res) => {
       res.setHeader("Content-Type", "text/html");
@@ -89,8 +91,52 @@ test("probeSelectorCandidates reports matchCount > 1 for a non-unique candidate"
       );
       assert.equal(outcome.ok, true);
       if (!outcome.ok) return;
-      assert.equal(outcome.results[0].selectedSelector, "button");
-      assert.equal(outcome.results[0].matchCount, 3);
+      assert.equal(outcome.results[0].selectedSelector, null);
+      assert.equal(outcome.results[0].matchCount, null);
+      assert.deepEqual(outcome.results[0].rejected, [{ selector: "button", reason: "ambiguous: 3 matches" }]);
+    }
+  );
+});
+
+const PROBE_OPTS = { allowPrivateHosts: true, allowHttp: true, navigationTimeoutMs: 5000, perCandidateTimeoutMs: 400, totalBudgetMs: 10000 };
+
+test("probe (local fixture): six matching buttons are rejected, a semantically wrong unique element is rejected, the intended control is accepted", async () => {
+  await withServer(
+    (_req, res) => {
+      res.setHeader("Content-Type", "text/html");
+      res.end(`<!doctype html><html><body>
+        <header>${Array.from({ length: 6 }, (_, i) => `<button class="nav-btn" data-testid="nav-${i}">Nav ${i}</button>`).join("")}</header>
+        <div id="reset-email" data-testid="reset-email">Enter your email below</div>
+        <input type="email" data-testid="reset-email-input" aria-label="Email address">
+        <button type="button" data-testid="reset-submit-btn" disabled>Disabled twin</button>
+        <button type="button" data-testid="reset-send-btn">Send reset code</button>
+      </body></html>`);
+    },
+    async (baseUrl) => {
+      const outcome = await probeSelectorCandidates(baseUrl, [
+        // Six identical candidates: never "pick the first one".
+        { key: "buttons.nav", kind: "click", candidates: [".nav-btn"], identity: { tokens: ["nav-btn"] } },
+        // Unique but wrong: a <div> is not a fillable field; the real input comes next and is accepted.
+        { key: "fields.reset-email", kind: "fill", candidates: ["#reset-email", '[data-testid="reset-email-input"]'], identity: { tokens: ["reset-email"] } },
+        // Unique but disabled, then unique and enabled with the step's identity.
+        { key: "buttons.reset-send", kind: "click", candidates: ['[data-testid="reset-submit-btn"]', '[data-testid="reset-send-btn"]'], identity: { tokens: ["reset-send-btn"] } },
+        // Unique, clickable, but not the control the step meant.
+        { key: "buttons.checkout", kind: "click", candidates: ['[data-testid="reset-send-btn"]'], identity: { tokens: ["checkout-submit"] } },
+      ], PROBE_OPTS);
+      assert.equal(outcome.ok, true);
+      if (!outcome.ok) return;
+      const by = (k: string) => outcome.results.find((r) => r.key === k)!;
+      assert.equal(by("buttons.nav").selectedSelector, null);
+      assert.match(by("buttons.nav").rejected![0].reason, /ambiguous: 6 matches/);
+      assert.equal(by("fields.reset-email").selectedSelector, '[data-testid="reset-email-input"]');
+      assert.match(by("fields.reset-email").rejected![0].reason, /not an editable text field/);
+      assert.deepEqual(by("fields.reset-email").semantic, { verified: true, identity: "data-testid", role: "textbox" });
+      assert.equal(by("fields.reset-email").element?.editable, true);
+      assert.equal(by("buttons.reset-send").selectedSelector, '[data-testid="reset-send-btn"]');
+      assert.match(by("buttons.reset-send").rejected![0].reason, /disabled/);
+      assert.equal(by("buttons.reset-send").element?.accessibleName, "Send reset code");
+      assert.equal(by("buttons.checkout").selectedSelector, null);
+      assert.match(by("buttons.checkout").rejected![0].reason, /identity does not match/);
     }
   );
 });
@@ -212,7 +258,7 @@ test("probeSelectorCandidates is observational only: a real click-tracking butto
     async (baseUrl) => {
       const outcome = await probeSelectorCandidates(
         baseUrl,
-        [{ key: "buttons.danger", kind: "click", candidates: ["#danger"] }],
+        [{ key: "buttons.danger", kind: "click", candidates: ["#danger"], identity: { tokens: ["danger"] } }],
         { allowPrivateHosts: true, allowHttp: true, navigationTimeoutMs: 5000, perCandidateTimeoutMs: 500, totalBudgetMs: 8000 }
       );
       assert.equal(outcome.ok, true);

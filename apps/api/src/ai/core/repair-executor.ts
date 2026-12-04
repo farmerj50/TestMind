@@ -3,6 +3,8 @@ import { requestSpecHeal, requestSpecPatchOps } from "../../runner/llm.js";
 import type { AiExecutionContext } from "./types.js";
 import { resolveRepairConfigForFramework, type AiRepairConfig, type LiveProbeConfig } from "./policy.js";
 import { tryLiveSelectorProbeRepair } from "./live-selector-probe-rule.js";
+import { assertRepairSafety, RepairSafetyError } from './repair-safety.js';
+import { authorizeRepairTarget } from './repair-verification-target.js';
 import {
   applyHealOperations,
   buildHealPromptPayload,
@@ -528,6 +530,12 @@ function tryMalformedSelectorRepair(context: AiExecutionContext, specContent: st
 }
 
 export function tryRuleBasedRepair(context: AiExecutionContext): RuleRepairResult | null {
+  const result = proposeRuleBasedRepair(context);
+  if (result) assertRepairSafety(context.specContent ?? '', result.patchedSpec, context.job.adapterId);
+  return result;
+}
+
+function proposeRuleBasedRepair(context: AiExecutionContext): RuleRepairResult | null {
   const specContent = context.specContent;
   if (!specContent) return null;
 
@@ -617,46 +625,8 @@ export function tryRuleBasedRepair(context: AiExecutionContext): RuleRepairResul
   }
 
   if (containsStrictMode(context.failure.message)) {
-    const selectedBlock = findSelectedTestBlock(specContent, context.failure.testTitle);
-    if (selectedBlock) {
-      const hrefMatch = context.failure.message?.match(/href="([^"]+)"/);
-      if (hrefMatch) {
-        const href = hrefMatch[1];
-        const locatorLinePattern =
-          /(page\.(locator|getByRole|getByText|getByLabel|getByTestId|getByPlaceholder|getByAltText)\([^;()]*\))/m;
-        const locatorMatch = selectedBlock.block.match(locatorLinePattern);
-        if (locatorMatch) {
-          const original = locatorMatch[0];
-          const nextBlock = selectedBlock.block.replace(original, `page.locator('a[href="${href}"]').first()`);
-          return {
-            kind: "rule",
-            patchedSpec: replaceSelectedTestBlock(specContent, selectedBlock, nextBlock),
-            summary: `Auto-fixed strict-mode locator via href=${href}`,
-            note: "rule-based strict-mode href",
-            fixType: "rule_fixed",
-            fixDetails: { rule: "strict-mode-href", href },
-          };
-        }
-      }
-
-      const locatorPattern =
-        /page\.(locator|getByRole|getByText|getByLabel|getByTestId|getByPlaceholder|getByAltText)\([^;()]*\)(?!\s*\.(first|nth|filter|locator))/m;
-      const match = selectedBlock.block.match(locatorPattern);
-      if (match) {
-        const target = match[0];
-        const nextBlock = selectedBlock.block.replace(target, `${target}.first()`);
-        return {
-          kind: "rule",
-          patchedSpec: replaceSelectedTestBlock(specContent, selectedBlock, nextBlock),
-          summary: "Auto-selected first match for strict-mode locator",
-          note: "rule-based strict-mode",
-          fixType: "rule_fixed",
-          fixDetails: { rule: "strict-mode-first" },
-        };
-      }
-    }
+    throw new RepairSafetyError('Ambiguous locator requires verified identity; selecting the first match is not a safe repair');
   }
-
   return null;
 }
 
@@ -676,22 +646,28 @@ export async function executeRepairAttempt(input: {
 
   const connectionRefusedRule = tryConnectionRefusedBaseUrlRepair(context, context.specContent);
   if (connectionRefusedRule) {
+    assertRepairSafety(context.specContent, connectionRefusedRule.patchedSpec, effectiveAdapterId);
     return connectionRefusedRule;
   }
 
   // Tier 1: deterministic, synchronous, cheap.
   const ruleResult = tryRuleBasedRepair(context);
   if (ruleResult) {
+    assertRepairSafety(context.specContent, ruleResult.patchedSpec, effectiveAdapterId);
     return ruleResult;
   }
 
   // Tier 2: evidence-assisted, browser-driven, observational-only. Off by default; only
-  // ever fires for what Tier 1 didn't catch. Never throws into this function - any probe
-  // failure/timeout/auth-gate falls through to Tier 3 exactly as if Tier 2 didn't exist.
+  // ever fires for what Tier 1 didn't catch. Safety declines are terminal, never AI fallback.
   if (input.liveProbe?.enabled) {
-    const liveProbeResult = await tryLiveSelectorProbeRepair(context, input.liveProbe).catch(() => null);
+    await authorizeRepairTarget(context.job.baseUrl ?? '');
+    const liveProbeResult = await tryLiveSelectorProbeRepair(context, input.liveProbe);
     if (liveProbeResult) {
+      assertRepairSafety(context.specContent, liveProbeResult.patchedSpec, effectiveAdapterId);
       return liveProbeResult;
+    }
+    if (context.evidence.failureClasses.includes('missing_locator_comment')) {
+      throw new RepairSafetyError('live selector repair declined; alternative repair strategies are not authorized');
     }
   }
 
@@ -737,7 +713,7 @@ export async function executeRepairAttempt(input: {
           maxText: effectiveConfig.maxPatchText,
         });
         if (opValidation) {
-          throw new Error(`Structured patch validation failed: ${opValidation}`);
+          throw new RepairSafetyError(`Structured patch validation failed: ${opValidation}`);
         }
         patchedSpec = applyHealOperations(context.specContent, patchResult.operations);
         healedSummary = patchResult.summary;
@@ -746,6 +722,7 @@ export async function executeRepairAttempt(input: {
         operationTypes = patchResult.operations.map((op) => op.type);
         healMode = "structured";
       } catch (structuredErr) {
+        if (structuredErr instanceof RepairSafetyError) throw structuredErr;
         structuredFallbackReason =
           structuredErr instanceof Error ? structuredErr.message : String(structuredErr);
         if (forceStructuredRetry || !effectiveConfig.allowFullRewriteFallback) {
@@ -766,6 +743,7 @@ export async function executeRepairAttempt(input: {
     }
 
     patchedSpec = stripMarkdownCodeFence(patchedSpec);
+    assertRepairSafety(context.specContent, patchedSpec, effectiveAdapterId);
     const validationError = validatePatchedSpec(
       context.specContent,
       patchedSpec,

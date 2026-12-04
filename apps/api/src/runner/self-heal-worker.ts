@@ -5,27 +5,17 @@ import { redis } from './redis.js';
 import { prisma } from '../prisma.js';
 import type { SelfHealPayload, RunPayload } from './queue.js';
 import { enqueueRun } from './queue.js';
-import { GENERATED_ROOT } from "../lib/storageRoots.js";
 import { DEFAULT_FRAMEWORK_ID } from "@testmind/core/framework";
 import { executeAutonomousRepairAction } from "../ai/core/action-service.js";
 import {
-  buildSpecCandidates,
-  findExistingPath,
-  guessRepoRoot,
-  toPosix,
-} from "../ai/core/context.js";
-import {
-  recordLlmRepairSuccess,
+  curatedMirrorPaths,
   recordRepairFailure,
-  recordRuleRepairSuccess,
-  shouldQueueFinalSuiteRerun,
-  shouldQueueTargetedRerun,
 } from "../ai/core/repair-service.js";
+import { approveRepairProposal } from "../ai/core/repair-approval.js";
+import { isStagedRepair, stageAndVerifyRepair } from "../ai/core/staged-repair.js";
+import { authorizeRepairVerification } from '../ai/core/repair-verification-target.js';
+import type { AiExecutionContext } from "../ai/core/types.js";
 import { readSelfHealPolicy } from "../ai/core/policy.js";
-import {
-  isInfraError,
-  type HealFixType,
-} from "../ai/core/repair-policy.js";
 
 const TestRunStatus = {
   queued: "queued",
@@ -41,151 +31,59 @@ const HealingStatus = {
   failed: "failed",
 } as const;
 
-async function triggerRerun(
-  projectId: string,
-  rerunOfId: string,
-  adapterId?: string,
-  grep?: string,
-  headed?: boolean,
-  baseUrl?: string,
-  localRepoRoot?: string,
-  targetSpec?: string,
-  options?: { healOnly?: boolean }
+
+// Verification run for a staged (not yet published) repair: runs the complete repaired test from its
+// isolated staging folder against the attempt's own target. It never self-heals itself, and its
+// results are attributed to the attempt's test case (see worker.ts stagedRepair handling).
+export async function createStagedVerificationRun(
+  job: SelfHealPayload,
+  context: AiExecutionContext,
+  input: { attemptId: string; stagedPath: string; testCaseId: string; testTitle: string }
 ) {
-  const projectRecord = await prisma.project.findUnique({
-    where: { id: projectId },
-    select: { sharedSteps: true },
-  });
-  const sharedSteps = projectRecord?.sharedSteps;
-  let effectiveBaseUrl = typeof baseUrl === "string" && baseUrl.trim() ? baseUrl.trim() : undefined;
-  if (!effectiveBaseUrl) {
-    let currentRunId: string | null = rerunOfId;
-    for (let depth = 0; depth < 5 && currentRunId; depth += 1) {
-      const runRecord = await prisma.testRun.findUnique({
-        where: { id: currentRunId },
-        select: { rerunOfId: true, paramsJson: true },
-      });
-      const inheritedBaseUrl =
-        typeof (runRecord?.paramsJson as any)?.baseUrl === "string"
-          ? (runRecord?.paramsJson as any).baseUrl.trim()
-          : "";
-      if (inheritedBaseUrl) {
-        effectiveBaseUrl = inheritedBaseUrl;
-        break;
-      }
-      currentRunId = runRecord?.rerunOfId ?? null;
-    }
-  }
-  if (!effectiveBaseUrl) {
-    const projectBaseUrl =
-      typeof (sharedSteps as any)?.baseUrl === "string"
-        ? (sharedSteps as any).baseUrl.trim()
-        : "";
-    if (projectBaseUrl) {
-      effectiveBaseUrl = projectBaseUrl;
-    }
-  }
-  const params: Record<string, any> = {};
-  const effectiveAdapterId = adapterId || DEFAULT_FRAMEWORK_ID;
-  if (headed !== undefined) params.headful = headed;
-  if (effectiveBaseUrl) params.baseUrl = effectiveBaseUrl;
-  params.adapterId = effectiveAdapterId;
-  params.mode = "ai";
-  params.livePreview = true;
-  if (sharedSteps !== undefined) params.sharedSteps = sharedSteps;
-  if (localRepoRoot) params.localRepoRoot = localRepoRoot;
-  if (targetSpec) params.targetSpec = targetSpec;
-  if (grep) params.requestedGrep = grep;
-  const rerun = await prisma.testRun.create({
-    data: {
-      projectId,
-      rerunOfId,
-      status: TestRunStatus.running,
-      startedAt: new Date(),
-      trigger: "self-heal",
-      paramsJson: Object.keys(params).length ? params : undefined,
-    },
-  });
-
-  if (options?.healOnly) {
-    console.log(
-      `[self-heal] heal-only mode: skipping rerun queue for ${targetSpec ?? "full suite"} (run ${rerun.id})`
-    );
-    await prisma.testRun.update({
-      where: { id: rerun.id },
-      data: {
-        status: TestRunStatus.succeeded,
-        finishedAt: new Date(),
-        summary: "Self-heal patch applied; rerun skipped",
-      },
-    });
-    return;
-  }
-
-  let resolvedSpec = targetSpec;
-  if (targetSpec && !path.isAbsolute(targetSpec)) {
-    const repoRoot = localRepoRoot ? path.resolve(localRepoRoot) : guessRepoRoot();
-    const normalizedSpecPath =
-      targetSpec.replace(/\\/g, "/").replace(/^\.?\/+/, "") || targetSpec;
-    if (normalizedSpecPath.startsWith("testmind-generated/")) {
-      const preferred = path.join(repoRoot, normalizedSpecPath);
-      const generatedRoot = path.resolve(GENERATED_ROOT);
-      const strippedGenerated = normalizedSpecPath.replace(/^testmind-generated[\\/]/, "");
-      const generatedCandidate = path.join(generatedRoot, strippedGenerated);
-      resolvedSpec =
-        (await findExistingPath([preferred, generatedCandidate])) ??
-        path.join(repoRoot, normalizedSpecPath);
-    } else {
-      const candidates = buildSpecCandidates(repoRoot, normalizedSpecPath, targetSpec, effectiveAdapterId, projectId);
-      resolvedSpec = (await findExistingPath(candidates)) ?? path.join(repoRoot, normalizedSpecPath);
-    }
-  }
-  if (resolvedSpec) {
-    const repoRoot = localRepoRoot ? path.resolve(localRepoRoot) : guessRepoRoot();
-    const resolvedPosix = toPosix(path.resolve(resolvedSpec));
-    const repoRootPosix = toPosix(path.resolve(repoRoot));
-    const generatedRootPosix = toPosix(path.resolve(GENERATED_ROOT));
-    if (resolvedPosix.startsWith(`${generatedRootPosix}/`)) {
-      const rel = resolvedPosix.slice(generatedRootPosix.length + 1);
-      resolvedSpec = `testmind-generated/${rel}`;
-    } else if (resolvedPosix.startsWith(`${repoRootPosix}/`)) {
-      resolvedSpec = resolvedPosix.slice(repoRootPosix.length + 1);
-    }
-  }
-
-  const payload: RunPayload = {
-    projectId,
-    adapterId: effectiveAdapterId,
-    localRepoRoot,
-    file: resolvedSpec,
-    grep,
-    baseUrl: effectiveBaseUrl,
-    livePreview: true,
+  const baseUrl = (job.baseUrl ?? context.job.baseUrl ?? "").trim();
+  if (!baseUrl) throw new Error("A staged repair needs the original target base URL to be verified");
+  const authorized = await authorizeRepairVerification({ attemptId: input.attemptId, projectId: job.projectId, testCaseId: input.testCaseId, originalRunId: job.runId, baseUrl });
+  const adapterId = job.adapterId || DEFAULT_FRAMEWORK_ID;
+  const project = await prisma.project.findUnique({ where: { id: job.projectId }, select: { sharedSteps: true } });
+  const params: Record<string, any> = {
+    adapterId,
+    mode: "ai",
+    baseUrl,
+    targetSpec: input.stagedPath,
+    requestedGrep: `(?:^|\\s)${input.testTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+    disableAutoSelfHeal: true,
+    targetPolicy: 'test_target',
+    stagedRepair: { attemptId: input.attemptId, testCaseId: input.testCaseId, testTitle: input.testTitle },
   };
-  if (headed !== undefined) payload.headed = headed;
-
-  try {
-    await enqueueRun(rerun.id, payload);
-    console.log(
-      "[self-heal] queued rerun",
-      rerun.id,
-      "grep:",
-      grep ?? "(full suite)",
-      "headed:",
-      headed ?? "(default)"
-    );
-  } catch (err) {
-    await prisma.testRun.update({
-      where: { id: rerun.id },
-      data: {
-        status: TestRunStatus.failed,
-        finishedAt: new Date(),
-        error: String(err),
-      },
-    });
-    console.error(`[self-heal] failed to enqueue rerun ${rerun.id}:`, err);
-    throw err;
-  }
+  if (job.headed !== undefined) params.headful = job.headed;
+  if (project?.sharedSteps !== undefined) params.sharedSteps = project.sharedSteps;
+  if (context.repoRoot) params.localRepoRoot = context.repoRoot;
+  const run = await prisma.testRun.create({
+    data: { projectId: job.projectId, environmentId: authorized.environmentId, rerunOfId: job.runId, status: TestRunStatus.queued, trigger: "self-heal", paramsJson: params },
+  });
+  const payload: RunPayload = {
+    projectId: job.projectId,
+    adapterId,
+    localRepoRoot: context.repoRoot,
+    file: input.stagedPath,
+    grep: params.requestedGrep,
+    baseUrl,
+    livePreview: false,
+    targetPolicy: 'test_target',
+  };
+  if (job.headed !== undefined) payload.headed = job.headed;
+  return {
+    runId: run.id,
+    queue: async () => {
+      try {
+        await enqueueRun(run.id, payload, { kind: "child", rootType: "test_run", rootId: job.runId });
+        console.log("[self-heal] queued staged verification run", run.id, "for attempt", input.attemptId);
+      } catch (err) {
+        await prisma.testRun.update({ where: { id: run.id }, data: { status: TestRunStatus.failed, finishedAt: new Date(), error: String(err) } });
+        throw err;
+      }
+    },
+  };
 }
 
 const SELF_HEAL_POLICY = readSelfHealPolicy();
@@ -223,121 +121,43 @@ export const selfHealWorker = new Worker(
         policy: SELF_HEAL_POLICY,
       });
 
-      const writeAndRecordSuccess = async (
-        patched: string,
-        summary: string,
-        note: string,
-        fixType: HealFixType = "rule_fixed",
-        fixDetails?: Record<string, unknown>
-      ) => {
-        await recordRuleRepairSuccess({
-          attemptId,
-          context,
-          patchedSpec: patched,
-          summary,
-          note,
-          fixType,
-          fixDetails,
-        });
-        // Journey 1: stamp the attempt with rerun intent so the audit trail is complete
-        await prisma.testHealingAttempt.update({
-          where: { id: attemptId },
-          data: {
-            summary,
-            response: {
-              rerunQueued: !skipAutoRerun,
-              queuedAt: skipAutoRerun ? null : new Date().toISOString(),
-              targetSpec: context.repoRelativePath ?? null,
-              testTitle: context.failure.testTitle ?? null,
-              fixType,
-              ...(fixDetails ? { fixDetails } : {}),
-            } as any,
-          },
-        });
-        if (skipAutoRerun) return;
-        await triggerRerun(
-          job.data.projectId,
-          job.data.runId,
-          job.data.adapterId,
-          context.failure.testTitle ?? undefined,
-          job.data.headed,
-          job.data.baseUrl,
-          context.repoRoot,
-          context.repoRelativePath,
-          { healOnly: SELF_HEAL_POLICY.healOnly }
-        );
-      };
 
-      if (repairResult.kind === "rule") {
-        await writeAndRecordSuccess(
-          repairResult.patchedSpec,
-          repairResult.summary,
-          repairResult.note,
-          repairResult.fixType,
-          repairResult.fixDetails
-        );
-        return;
-      }
-
-      await recordLlmRepairSuccess({
-        attemptId,
-        context,
-        result: repairResult,
-      });
-      console.log(
-        `[self-heal] finished attempt ${attemptId} for run ${job.data.runId} (status=succeeded)`
-      );
-
-      if (isInfraError(context.failure.message)) {
-        console.log(
-          `[self-heal] detected infra-like failure for run ${job.data.runId}; skipping rerun`
-        );
-        return;
-      }
-
-      // Journey 1: stamp LLM repair attempt with rerun intent
-      await prisma.testHealingAttempt.update({
-        where: { id: attemptId },
-        data: {
-          response: {
-            mode: "llm",
-            rerunQueued: !skipAutoRerun,
-            queuedAt: skipAutoRerun ? null : new Date().toISOString(),
-            targetSpec: context.repoRelativePath ?? null,
-            testTitle: context.failure.testTitle ?? null,
-          },
-        },
-      });
-
-      if (skipAutoRerun) return;
-
-      if (shouldQueueTargetedRerun(job.data.totalFailed)) {
-        await triggerRerun(
-          job.data.projectId,
-          job.data.runId,
-          job.data.adapterId,
-          context.failure.testTitle ?? undefined,
-          job.data.headed,
-          job.data.baseUrl,
-          context.repoRoot,
-          context.repoRelativePath,
-          { healOnly: SELF_HEAL_POLICY.healOnly }
-        );
-      } else {
-        if (await shouldQueueFinalSuiteRerun(job.data.runId)) {
-          await triggerRerun(
-            job.data.projectId,
-            job.data.runId,
-            job.data.adapterId,
-            undefined,
-            job.data.headed,
-            job.data.baseUrl,
-            context.repoRoot,
-            context.repoRelativePath,
-            { healOnly: SELF_HEAL_POLICY.healOnly }
-          );
+      // Every repair is verified before publication: staged in isolation, approved when it may
+      // add side-effecting actions, run in full, and only then written to the active spec.
+      if (isStagedRepair(repairResult)) {
+        const proposal = repairResult.kind === 'rule' ? repairResult : {
+          kind: 'rule' as const, patchedSpec: repairResult.patchedSpec, summary: repairResult.summary,
+          note: 'AI proposal; verification required', fixType: 'llm_patch_fixed' as const,
+          fixDetails: { mode: repairResult.mode },
+        };
+        if (SELF_HEAL_POLICY.healOnly || skipAutoRerun) {
+          await prisma.testHealingAttempt.update({
+            where: { id: attemptId },
+            data: {
+              status: "needs_review",
+              summary: "Repair proposed but not published: caller disabled the staged verification run it requires",
+              originalSpec: context.specContent ?? "",
+              repairedSpec: repairResult.patchedSpec,
+              targetSpec: context.repoAbsolutePath,
+              response: { fixType: proposal.fixType, fixDetails: proposal.fixDetails, rerunQueued: false } as any,
+            },
+          });
+          return;
         }
+        const outcome = await stageAndVerifyRepair(
+          { attemptId, context, repairResult: proposal },
+          {
+            db: prisma as any,
+            approve: approveRepairProposal,
+            mirrors: curatedMirrorPaths,
+            createVerificationRun: (input) => createStagedVerificationRun(job.data, context, input),
+          }
+        );
+        console.log(`[self-heal] attempt ${attemptId}: repair ${outcome === "verifying" ? "staged for verification" : "held for review (not executed)"}`);
+        return;
       }
+
+      throw new Error('Repair strategy has no staged verification contract');
     } catch (err: any) {
       const msg = err?.message ?? String(err);
       await recordRepairFailure({ attemptId, message: msg });

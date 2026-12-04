@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { tryLiveSelectorProbeRepair } from "./live-selector-probe-rule.js";
+import { repairCandidates, tryLiveSelectorProbeRepair } from "./live-selector-probe-rule.js";
+import { validateAssertionIntent } from "./repair-policy.js";
+import { validateInputsPreserved } from "./staged-repair.js";
 import type { AiExecutionContext } from "./types.js";
-import type { ProbeOutcome } from "../../testmind/runtime/live-page-probe.js";
+import type { ElementDescription, ProbeOutcome, ProbeTarget } from "../../testmind/runtime/live-page-probe.js";
 
-// Mirrors generator.ts's actual emission format exactly (test.step title = "N. Fill|Click
-// <raw selector>", JSON.stringify-escaped; body = formatMissingLocatorAction's
-// "// Missing locator <bucket>.<name> on <pagePath>; add it to shared locators and rerun
-// generation." comment) rather than a guessed shape — see generator.ts:348-353,539-544.
+// Mirrors the legacy generator emission exactly: step title "N. Fill|Click <raw selector>"
+// (JSON-escaped) and an empty step body holding the "// Missing locator ..." placeholder.
 const FIXTURE_SPEC = `import { test, expect } from '@playwright/test';
 
 test("Forgot password flow", async ({ page }, testInfo) => {
@@ -49,16 +49,7 @@ test("A different test", async ({ page }, testInfo) => {
 function baseContext(overrides?: Partial<AiExecutionContext>): AiExecutionContext {
   return {
     mode: "repair",
-    job: {
-      runId: "run_1",
-      testResultId: "result_1",
-      testCaseId: "case_1",
-      attemptId: "attempt_1",
-      projectId: "project_1",
-      totalFailed: 1,
-      testTitle: "Forgot password flow",
-      baseUrl: "https://www.bes-app.com",
-    },
+    job: { runId: "run_1", testResultId: "result_1", testCaseId: "case_1", attemptId: "attempt_1", projectId: "project_1", totalFailed: 1, testTitle: "Forgot password flow", baseUrl: "https://staging.example.test" },
     scope: { projectId: "project_1", testCaseId: "case_1" },
     repoRoot: "/repo",
     repoRelativePath: "spec.ts",
@@ -70,186 +61,127 @@ function baseContext(overrides?: Partial<AiExecutionContext>): AiExecutionContex
   } as AiExecutionContext;
 }
 
-function okOutcome(entries: Array<{ key: string; selector: string | null; matchCount: number | null }>): ProbeOutcome {
+function el(o: Partial<ElementDescription>): ElementDescription {
+  return { tag: "div", type: null, role: null, accessibleName: null, testId: null, name: null, id: null, ariaLabel: null, label: null, placeholder: null, text: null, hasHref: false, contentEditable: false, editable: false, enabled: true, visible: true, ...o };
+}
+const emailInput = el({ tag: "input", type: "email", name: "forgot-email-input", editable: true });
+const submitButton = el({ tag: "button", type: "submit", text: "Send reset link", accessibleName: "Send reset link" });
+
+type Entry = { key: string; selector: string | null; matchCount: number | null; element?: ElementDescription };
+function outcome(entries: Entry[]): ProbeOutcome {
   return {
-    ok: true,
-    authGated: false,
-    finalUrl: "https://www.bes-app.com/forgot-password",
-    results: entries.map((e) => ({
-      key: e.key,
-      selectedSelector: e.selector,
-      matchCount: e.matchCount,
-      attemptedSelectors: e.selector ? [e.selector] : [],
-    })),
+    ok: true, authGated: false, finalUrl: "https://staging.example.test/forgot-password",
+    results: entries.map((e) => ({ key: e.key, selectedSelector: e.selector, matchCount: e.matchCount, attemptedSelectors: e.selector ? [e.selector] : [], element: e.element })),
   };
 }
+const FIELD_OK: Entry = { key: "fields.forgot-email-input", selector: '[name="forgot-email-input"]', matchCount: 1, element: emailInput };
+const BUTTON_OK: Entry = { key: "buttons.button-type-submit", selector: 'button[type="submit"]', matchCount: 1, element: submitButton };
+// Authorized test data for the fill step (the legacy spec itself no longer carries the value).
+const authorized = { resolveFillValue: (s: { name: string }) => (s.name === "forgot-email-input" ? "qa@example.test" : null) };
 
-test("tryLiveSelectorProbeRepair patches both fill and click sites when both resolve uniquely", async () => {
-  let callCount = 0;
-  const result = await tryLiveSelectorProbeRepair(
-    baseContext(),
-    {},
-    {
-      probe: async (_url, targets) => {
-        callCount++;
-        assert.equal(targets.length, 2);
-        return okOutcome([
-          { key: "fields.forgot-email-input", selector: '[name="forgot-email-input"]', matchCount: 1 },
-          { key: "buttons.button-type-submit", selector: 'button[type="submit"]', matchCount: 1 },
-        ]);
-      },
-    }
-  );
-
-  assert.equal(callCount, 1);
+test("a fully resolved, unique, semantically verified repair is proposed for staged verification - no .first(), authorized value only", async () => {
+  const result = await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => outcome([FIELD_OK, BUTTON_OK]) });
   assert.ok(result);
-  assert.equal(result?.kind, "rule");
-  assert.equal(result?.fixType, "rule_fixed");
-  assert.ok(result?.patchedSpec.includes(
-    `await page.locator("[name=\\"forgot-email-input\\"]").first().fill("qa+auto@example.com");`
-  ));
-  assert.ok(result?.patchedSpec.includes(`await page.locator("button[type=\\"submit\\"]").first().click();`));
-  assert.ok(!result?.patchedSpec.includes("// Missing locator fields.forgot-email-input"));
-  assert.ok(!result?.patchedSpec.includes("// Missing locator buttons.button-type-submit"));
-  // the unrelated second test in the file must be untouched
-  assert.ok(result?.patchedSpec.includes('await test.step("1. Navigate to /login"'));
-
-  const fixDetails = result?.fixDetails as any;
-  assert.equal(fixDetails.tier, "live-probe");
-  assert.equal(fixDetails.healingAttemptId, "attempt_1");
-  assert.equal(fixDetails.testCaseId, "case_1");
-  assert.equal(fixDetails.resolved.length, 2);
-  assert.equal(fixDetails.pendingLocatorPromotion.length, 2);
-  assert.equal(fixDetails.pendingLocatorPromotion[0].projectId, "project_1");
-  assert.equal(fixDetails.pendingLocatorPromotion[0].pagePath, "/forgot-password");
+  const spec = result!.patchedSpec;
+  assert.ok(spec.includes(`await page.locator("[name=\\"forgot-email-input\\"]").fill("qa@example.test");`));
+  assert.ok(spec.includes(`await page.locator("button[type=\\"submit\\"]").click();`));
+  assert.ok(!spec.includes(".first()"), "an ambiguous match must fail loudly at run time, not act on the first element");
+  assert.ok(!spec.includes("qa+auto@example.com"), "no guessed value");
+  assert.ok(!/Missing locator (fields|buttons)\.forgot|button-type-submit on/.test(spec.split('test("A different test"')[0]));
+  assert.ok(spec.includes('await test.step("1. Navigate to /login"'), "the unrelated test is untouched");
+  const d = result!.fixDetails as any;
+  assert.equal(d.requiresStagedVerification, true);
+  assert.deepEqual(d.authorizedFillValues, ["qa@example.test"]);
+  assert.deepEqual(d.sideEffectSteps, ["buttons.button-type-submit"]);
+  assert.match(result!.summary, /pending verification/);
+  assert.equal(d.pendingLocatorPromotion.length, 2);
+  assert.ok(d.pendingLocatorPromotion.every((p: any) => p.semanticVerified === true && p.matchCount === 1 && p.projectId === "project_1"));
 });
 
-test("tryLiveSelectorProbeRepair applies a partial patch when only one site resolves", async () => {
-  const result = await tryLiveSelectorProbeRepair(
-    baseContext(),
-    {},
-    {
-      probe: async () =>
-        okOutcome([
-          { key: "fields.forgot-email-input", selector: '[name="forgot-email-input"]', matchCount: 1 },
-          { key: "buttons.button-type-submit", selector: null, matchCount: null },
-        ]),
-    }
-  );
-
-  assert.ok(result);
-  assert.ok(result?.patchedSpec.includes(".first().fill("));
-  // the unresolved site keeps its original placeholder untouched
-  assert.ok(result?.patchedSpec.includes("// Missing locator buttons.button-type-submit"));
-  const fixDetails = result?.fixDetails as any;
-  assert.equal(fixDetails.resolved.length, 1);
-  assert.equal(fixDetails.pendingLocatorPromotion.length, 1);
+test("six matching buttons: repair rejected (ambiguity is unresolved, never repaired)", async () => {
+  const result = await tryLiveSelectorProbeRepair(baseContext(), {}, {
+    ...authorized,
+    probe: async () => outcome([FIELD_OK, { key: "buttons.button-type-submit", selector: "button", matchCount: 6, element: submitButton }]),
+  });
+  assert.equal(result, null);
 });
 
-test("tryLiveSelectorProbeRepair excludes non-unique (matchCount > 1) selectors from promotion but still applies the repair", async () => {
-  const result = await tryLiveSelectorProbeRepair(
-    baseContext(),
-    {},
-    {
-      probe: async () =>
-        okOutcome([
-          { key: "fields.forgot-email-input", selector: '[name="forgot-email-input"]', matchCount: 1 },
-          { key: "buttons.button-type-submit", selector: "button", matchCount: 6 },
-        ]),
-    }
-  );
-
-  assert.ok(result);
-  // still patched into the spec for the one-off repair
-  assert.ok(result?.patchedSpec.includes(`await page.locator("button").first().click();`));
-  const fixDetails = result?.fixDetails as any;
-  assert.equal(fixDetails.resolved.length, 2);
-  // but only the unique one is eligible for shared-locator promotion
-  assert.equal(fixDetails.pendingLocatorPromotion.length, 1);
-  assert.equal(fixDetails.pendingLocatorPromotion[0].name, "forgot-email-input");
+test("wrong semantic element: repair rejected (a unique <div> for a click; a unique button for a fill; a different control's identity)", async () => {
+  const div = el({ tag: "div", text: "Send reset link" });
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => outcome([FIELD_OK, { ...BUTTON_OK, element: div }]) }), null);
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => outcome([{ ...FIELD_OK, element: submitButton }, BUTTON_OK]) }), null);
+  const otherInput = el({ tag: "input", type: "search", name: "site-search", editable: true });
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => outcome([{ ...FIELD_OK, selector: "[data-testid*=\"forgot-email-input\"]", element: otherInput }, BUTTON_OK]) }), null);
+  const disabled = el({ ...submitButton, enabled: false });
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => outcome([FIELD_OK, { ...BUTTON_OK, element: disabled }]) }), null);
+  // No element description at all (e.g. an older probe) is not evidence either.
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => outcome([FIELD_OK, { ...BUTTON_OK, element: undefined }]) }), null);
 });
 
-test("tryLiveSelectorProbeRepair orders the generic fallback candidates (input, button) by step kind", async () => {
-  // Regression test for a real finding from manual validation against a live site: the
-  // shared generateSelectorSuggestions always appends "input" before "button", so a click
-  // target whose specific candidates all fail to resolve could land on the page's one
-  // <input> before ever trying <button>. Confirmed live against bes-app.com's
-  // forgot-password page (a submit <button> with no type="submit" attribute, one bare
-  // <input> on the page) before this fix existed.
-  let capturedTargets: any[] = [];
-  await tryLiveSelectorProbeRepair(
-    baseContext(),
-    {},
-    {
-      probe: async (_url, targets) => {
-        capturedTargets = targets;
-        return okOutcome([
-          { key: "fields.forgot-email-input", selector: null, matchCount: null },
-          { key: "buttons.button-type-submit", selector: null, matchCount: null },
-        ]);
-      },
-    }
-  );
-
-  const fillTarget = capturedTargets.find((t) => t.key === "fields.forgot-email-input");
-  const clickTarget = capturedTargets.find((t) => t.key === "buttons.button-type-submit");
-
-  // Both "input" and "button" are present in each list (generateSelectorSuggestions always
-  // pushes both as a last resort) - what matters is their relative order per kind.
-  assert.ok(fillTarget.candidates.includes("input"));
-  assert.ok(fillTarget.candidates.includes("button"));
-  assert.ok(
-    fillTarget.candidates.indexOf("input") < fillTarget.candidates.indexOf("button"),
-    "fill target should try input before button"
-  );
-
-  assert.ok(clickTarget.candidates.includes("input"));
-  assert.ok(clickTarget.candidates.includes("button"));
-  assert.ok(
-    clickTarget.candidates.indexOf("button") < clickTarget.candidates.indexOf("input"),
-    "click target should try button before input"
-  );
-});
-
-test("tryLiveSelectorProbeRepair returns null and never calls the probe when the page path looks auth-gated", async () => {
-  const spec = FIXTURE_SPEC.replace(/\/forgot-password/g, "/login");
+test("missing original fill value: repair declined before any browser work", async () => {
   let called = false;
-  const result = await tryLiveSelectorProbeRepair(
-    baseContext({ specContent: spec }),
-    {},
-    { probe: async () => { called = true; return okOutcome([]); } }
-  );
+  const result = await tryLiveSelectorProbeRepair(baseContext(), {}, { probe: async () => { called = true; return outcome([FIELD_OK, BUTTON_OK]); } });
   assert.equal(result, null);
   assert.equal(called, false);
 });
 
-test("tryLiveSelectorProbeRepair returns null when the job has no baseUrl", async () => {
-  const ctx = baseContext();
-  (ctx.job as any).baseUrl = undefined;
-  const result = await tryLiveSelectorProbeRepair(ctx, {}, { probe: async () => okOutcome([]) });
+test("unresolved secondary placeholder: no repair is proposed (all or nothing)", async () => {
+  const result = await tryLiveSelectorProbeRepair(baseContext(), {}, {
+    ...authorized,
+    probe: async () => outcome([FIELD_OK, { key: "buttons.button-type-submit", selector: null, matchCount: null }]),
+  });
   assert.equal(result, null);
 });
 
-test("tryLiveSelectorProbeRepair returns null when missing_locator_comment isn't in the failure classes", async () => {
-  const ctx = baseContext({ evidence: { failureClasses: ["some_other_class"], artifacts: [] } });
-  const result = await tryLiveSelectorProbeRepair(ctx, {}, { probe: async () => okOutcome([]) });
-  assert.equal(result, null);
+test("placeholders on two pages, or more than one attempt may repair, decline instead of patching a subset", async () => {
+  const twoPages = FIXTURE_SPEC.replace("buttons.button-type-submit on /forgot-password", "buttons.button-type-submit on /reset");
+  let called = false;
+  const probe = async () => { called = true; return outcome([FIELD_OK, BUTTON_OK]); };
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext({ specContent: twoPages }), {}, { ...authorized, probe }), null);
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), { maxSitesPerAttempt: 1 }, { ...authorized, probe }), null);
+  assert.equal(called, false);
 });
 
-test("tryLiveSelectorProbeRepair returns null when the probe outcome is ok:false", async () => {
-  const result = await tryLiveSelectorProbeRepair(
-    baseContext(),
-    {},
-    { probe: async () => ({ ok: false, authGated: false, reason: "Navigation failed: timeout" }) }
-  );
-  assert.equal(result, null);
+test("bare 'input' and 'button' are never repair candidates; every target carries the step's identity", async () => {
+  assert.ok(!repairCandidates({ name: "forgot-email-input", rawSelectorText: '[name="forgot-email-input"]' }).some((c) => c === "input" || c === "button"));
+  let targets: ProbeTarget[] = [];
+  await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async (_u, t) => { targets = t; return outcome([]); } });
+  assert.equal(targets.length, 2);
+  for (const t of targets) {
+    assert.ok(!t.candidates.includes("input") && !t.candidates.includes("button"));
+    assert.ok(t.identity && (t.identity.tokens.length > 0 || t.identity.originalSelector));
+  }
+  assert.ok(targets.find((t) => t.kind === "fill")!.identity!.tokens.includes("forgot-email-input"));
 });
 
-test("tryLiveSelectorProbeRepair degrades to null (never hangs) when the probe never resolves", async () => {
-  const result = await tryLiveSelectorProbeRepair(
-    baseContext(),
-    { totalBudgetMs: 200 },
-    { probe: () => new Promise(() => {}) }
-  );
+test("negative-test values and assertions are preserved by the patch; a changed value is caught", async () => {
+  const negative = FIXTURE_SPEC
+    .replace(/test\("Forgot password flow", async \(\{ page \}, testInfo\) => \{\r?\n/, (m) => `${m}  await page.locator("#age").fill("-1");\n`)
+    .replace('      await captureStepArtifact(page, testInfo, "3. Click', '      await expect(page.getByText("Enter a valid age")).toBeVisible();\n      await captureStepArtifact(page, testInfo, "3. Click');
+  const result = await tryLiveSelectorProbeRepair(baseContext({ specContent: negative }), {}, { ...authorized, probe: async () => outcome([FIELD_OK, BUTTON_OK]) });
+  assert.ok(result);
+  const authorizedValues = (result!.fixDetails as any).authorizedFillValues;
+  assert.equal(validateAssertionIntent(negative, result!.patchedSpec), null);
+  assert.equal(validateInputsPreserved(negative, result!.patchedSpec, authorizedValues), null);
+  assert.ok(result!.patchedSpec.includes('fill("-1")') && result!.patchedSpec.includes('getByText("Enter a valid age")'));
+  const weakened = result!.patchedSpec.replace('fill("-1")', 'fill("25")');
+  assert.match(String(validateInputsPreserved(negative, weakened, authorizedValues)), /removed or changed a test input/);
+  const invented = result!.patchedSpec.replace('fill("qa@example.test")', 'fill("qa+auto@example.com")');
+  assert.match(String(validateInputsPreserved(negative, invented, authorizedValues)), /not from the test specification or authorized test data/);
+});
+
+test("returns null and never probes when the page path looks auth-gated", async () => {
+  let called = false;
+  const result = await tryLiveSelectorProbeRepair(baseContext({ specContent: FIXTURE_SPEC.replace(/\/forgot-password/g, "/login") }), {}, { ...authorized, probe: async () => { called = true; return outcome([]); } });
   assert.equal(result, null);
+  assert.equal(called, false);
+});
+
+test("returns null without a baseUrl, without the failure class, on probe ok:false, and on a hung probe", async () => {
+  const noBase = baseContext();
+  (noBase.job as any).baseUrl = undefined;
+  assert.equal(await tryLiveSelectorProbeRepair(noBase, {}, { ...authorized, probe: async () => outcome([FIELD_OK, BUTTON_OK]) }), null);
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext({ evidence: { failureClasses: ["some_other_class"], artifacts: [] } } as any), {}, { ...authorized, probe: async () => outcome([FIELD_OK, BUTTON_OK]) }), null);
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), {}, { ...authorized, probe: async () => ({ ok: false, authGated: false, reason: "Navigation failed: timeout" }) }), null);
+  assert.equal(await tryLiveSelectorProbeRepair(baseContext(), { totalBudgetMs: 200 }, { ...authorized, probe: () => new Promise(() => {}) }), null);
 });

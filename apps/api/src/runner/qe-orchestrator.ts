@@ -189,7 +189,7 @@ export function computeOverallStatus(stages: StageSnapshot[], coverage?: Scenari
   }
   if (coverage !== undefined && !coverage?.complete) {
     const passed = coverage?.counts.passed ?? 0;
-    return { status: passed ? "partial" : "unverified", reason: coverage ? `Verified ${passed}/${coverage.total} planned scenarios; ${coverage.counts.blocked} blocked, ${coverage.counts.unimplemented} unimplemented, ${coverage.counts.failed} failed` : "Scenario coverage evidence is missing" };
+    return { status: passed ? "partial" : "unverified", reason: coverage ? `Verified ${passed}/${coverage.total} planned scenarios; ${coverage.counts.observed ? `${coverage.counts.observed} weak observation(s) not counted as verified, ` : ""}${coverage.counts.blocked} blocked, ${coverage.counts.unimplemented} unimplemented, ${coverage.counts.failed} failed` : "Scenario coverage evidence is missing" };
   }
   if (exec === "succeeded") {
     if (o("repair") === "skipped" || o("repair") === null || o("repair") === "pending") return { status: "succeeded", reason: "All generated tests executed and passed" };

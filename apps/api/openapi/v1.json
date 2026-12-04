@@ -1,0 +1,1151 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "TestMind Integration API",
+    "version": "2026-12-01",
+    "description": "Versioned machine API for TestMind's autonomous quality engineering. Callers authenticate as an organization-scoped service principal with an API key (Authorization: Bearer tm_<prefix>_<secret>). Every resource is scoped to projects attached to the principal's organization and explicitly granted to the principal; anything else is reported as 404 not_found. Work-creating POSTs require an Idempotency-Key header. STATUS: implemented and tested locally only; not deployed. The API is disabled unless the server sets TM_PUBLIC_API_ENABLED=1."
+  },
+  "servers": [
+    {
+      "url": "/v1"
+    }
+  ],
+  "security": [
+    {
+      "apiKey": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "tm_<prefix>_<secret> issued to a service principal"
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+        },
+        "description": "Same key + same body replays the original response; same key + different body returns 422."
+      },
+      "ProjectId": {
+        "name": "projectId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ExecutionId": {
+        "name": "executionId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "RunId": {
+        "name": "runId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "requestId"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "examples": [
+                  "unauthorized",
+                  "insufficient_scope",
+                  "not_found",
+                  "rate_limited",
+                  "idempotency_key_required",
+                  "idempotency_key_reused",
+                  "idempotency_in_progress",
+                  "entitlement_limit",
+                  "feature_not_entitled",
+                  "license_inactive",
+                  "invalid_request",
+                  "invalid_state"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "requestId": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "Execution": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "blocked",
+              "succeeded",
+              "failed",
+              "canceled",
+              "paused",
+              "partial",
+              "unverified"
+            ]
+          },
+          "objective": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suiteId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baseUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryOf": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startedBy": {
+            "type": "string",
+            "enum": [
+              "service_principal",
+              "user"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "waiting",
+              "paused",
+              "completed",
+              "blocked",
+              "failed",
+              "canceled"
+            ],
+            "description": "Whether the execution itself finished. 'blocked' = finished in a state that needs human action (autonomous QE); 'waiting' = still waiting on an approval. status is the raw job state, kept for compatibility."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ExecutionOutcome",
+            "description": "Present on GET /executions/{id}, results, and terminal webhook events."
+          }
+        }
+      },
+      "QeRunInput": {
+        "type": "object",
+        "required": [
+          "inputKind",
+          "input"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "inputKind": {
+            "type": "string",
+            "enum": [
+              "app_url",
+              "page",
+              "user_story"
+            ]
+          },
+          "input": {
+            "type": "string",
+            "maxLength": 20000
+          },
+          "baseUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "environmentId": {
+            "type": "string"
+          },
+          "maxPages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          }
+        }
+      },
+      "Ok": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "Artifact": {
+        "type": "object",
+        "required": [
+          "id",
+          "runId",
+          "kind",
+          "name",
+          "sizeBytes",
+          "contentType",
+          "downloadable"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "screenshot",
+              "trace",
+              "video",
+              "log"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "integer"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "downloadable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ExecutionOutcome": {
+        "type": "object",
+        "description": "What the TESTS did, independent of the execution lifecycle. Counts come only from persisted test results.",
+        "required": [
+          "result",
+          "total",
+          "passed",
+          "failed",
+          "skipped",
+          "errors",
+          "complete",
+          "infrastructureError"
+        ],
+        "properties": {
+          "result": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "passed",
+              "failed",
+              "no_tests",
+              "not_run",
+              "error"
+            ],
+            "description": "error = no test results because something other than a test failed (see infrastructureError)"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "passed": {
+            "type": "integer"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "integer"
+          },
+          "errors": {
+            "type": "integer"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "infrastructureError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Accepted": {
+        "description": "Accepted (work admitted and queued)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/projects": {
+      "get": {
+        "operationId": "listProjects",
+        "x-scope": "projects:read",
+        "responses": {
+          "200": {
+            "description": "Granted, org-attached projects"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}": {
+      "get": {
+        "operationId": "getProject",
+        "x-scope": "projects:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project with suites and environments"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/requirements": {
+      "post": {
+        "operationId": "importRequirement",
+        "x-scope": "requirements:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 20000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Requirement recorded and mapped to evidence"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/knowledge": {
+      "get": {
+        "operationId": "getKnowledge",
+        "x-scope": "projects:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Discovered routes, APIs, coverage summary, recommendations"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/coverage": {
+      "get": {
+        "operationId": "getCoverage",
+        "x-scope": "quality:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Coverage metrics"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/defects": {
+      "get": {
+        "operationId": "getDefects",
+        "x-scope": "quality:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Suspected product defects awaiting review"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/analyses": {
+      "post": {
+        "operationId": "analyzeApplication",
+        "x-scope": "analyses:write",
+        "description": "Autonomous discovery + test plan, held for review before generation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QeRunInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/qe-runs": {
+      "post": {
+        "operationId": "startQeRun",
+        "x-scope": "qe:write",
+        "description": "Autonomous plan, generate, execute, triage.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QeRunInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/qe-runs/{runId}": {
+      "get": {
+        "operationId": "getQeRun",
+        "x-scope": "qe:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stages, plan/coverage evidence, test runs, approvals"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/qe-runs/{runId}/cancel": {
+      "post": {
+        "operationId": "cancelQeRun",
+        "x-scope": "qe:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Canceled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/qe-runs/{runId}/pause": {
+      "post": {
+        "operationId": "pauseQeRun",
+        "x-scope": "qe:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paused"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/qe-runs/{runId}/resume": {
+      "post": {
+        "operationId": "resumeQeRun",
+        "x-scope": "qe:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resumed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/projects/{projectId}/executions": {
+      "post": {
+        "operationId": "startExecution",
+        "x-scope": "executions:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "suiteId": {
+                    "type": "string"
+                  },
+                  "baseUrl": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "environmentId": {
+                    "type": "string"
+                  },
+                  "objective": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}": {
+      "get": {
+        "operationId": "getExecution",
+        "x-scope": "executions:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "execution": {
+                      "$ref": "#/components/schemas/Execution"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/cancel": {
+      "post": {
+        "operationId": "cancelExecution",
+        "x-scope": "executions:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Canceled"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/retry": {
+      "post": {
+        "operationId": "retryExecution",
+        "x-scope": "executions:write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/results": {
+      "get": {
+        "operationId": "getResults",
+        "x-scope": "executions:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "junit"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-test results (JSON) or JUnit XML"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/evidence": {
+      "get": {
+        "operationId": "getEvidence",
+        "x-scope": "executions:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Evidence artifact references (no raw storage paths)"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/artifacts": {
+      "get": {
+        "operationId": "listArtifacts",
+        "x-scope": "artifacts:read",
+        "description": "Allowlisted run evidence of this execution's test runs: Playwright screenshots, sanitized traces, videos and redacted run logs. Requires project read permission and the artifacts:read scope.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Artifact list with per-kind byte limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "artifacts": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Artifact"
+                      }
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    },
+                    "limits": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/artifacts/{artifactId}": {
+      "get": {
+        "operationId": "downloadArtifact",
+        "x-scope": "artifacts:read",
+        "description": "Downloads one artifact. Logs are redacted; traces are served only as the sanitized copy; 413 when over the kind's byte limit; 422 when a validated redacted copy cannot be produced.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          },
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Artifact bytes (Content-Disposition: attachment)",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/events": {
+      "get": {
+        "operationId": "getExecutionEvents",
+        "x-scope": "executions:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered events after the cursor"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/executions/{executionId}/repairs": {
+      "post": {
+        "operationId": "requestRepair",
+        "x-scope": "repairs:write",
+        "description": "Authorized self-heal request; routed through the dependency-aware repair gate (missing modules, environment failures and suspected product defects are escalated, never patched).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExecutionId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "testResultId"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "testResultId": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/entitlements": {
+      "get": {
+        "operationId": "getEntitlements",
+        "x-scope": "entitlements:read",
+        "responses": {
+          "200": {
+            "description": "Edition, state, features and limits"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/licenses/validate": {
+      "post": {
+        "operationId": "validateLicense",
+        "x-scope": "licenses:validate",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  },
+                  "installationId": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validation result for a license of the caller's organization"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/webhooks": {
+      "get": {
+        "operationId": "listWebhooks",
+        "x-scope": "webhooks:manage",
+        "responses": {
+          "200": {
+            "description": "Active webhook endpoints of the caller's organization"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createWebhook",
+        "x-scope": "webhooks:manage",
+        "description": "Registers an HTTPS endpoint. Returns the signing secret ONCE. Deliveries are POSTs signed with HMAC-SHA256 over `${id}.${timestamp}.${body}` (headers TestMind-Webhook-Id, -Timestamp, -Signature: v1=<hex>). Verify the signature, reject timestamps older than 300 s, and dedupe by id (delivery is at-least-once).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "url"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "events": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "execution.started",
+                        "execution.succeeded",
+                        "execution.failed",
+                        "execution.canceled",
+                        "execution.partial",
+                        "execution.unverified",
+                        "webhook.ping"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created; includes the signing secret once"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/webhooks/{webhookId}": {
+      "delete": {
+        "operationId": "deleteWebhook",
+        "x-scope": "webhooks:manage",
+        "parameters": [
+          {
+            "name": "webhookId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Disabled"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/webhooks/{webhookId}/test": {
+      "post": {
+        "operationId": "pingWebhook",
+        "x-scope": "webhooks:manage",
+        "parameters": [
+          {
+            "name": "webhookId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "A signed webhook.ping delivery was queued"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/webhooks/{webhookId}/deliveries": {
+      "get": {
+        "operationId": "listWebhookDeliveries",
+        "x-scope": "webhooks:manage",
+        "parameters": [
+          {
+            "name": "webhookId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent deliveries with status and attempts"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  }
+}

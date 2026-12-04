@@ -3,7 +3,7 @@ import { getAuth } from "@clerk/fastify";
 import { z } from "zod";
 import { prisma } from "../prisma.js";
 import { enqueueOperatorJob } from "../runner/queue.js";
-import { validateUrl } from "../lib/safe-fetch.js";
+import { checkTestTarget } from "../lib/outbound-policy.js";
 import { isLikelyGitRepoUrl } from "../lib/git-url.js";
 import { validatedEnv } from "../config/env.js";
 
@@ -63,7 +63,7 @@ export default async function qaAgentRoutes(app: FastifyInstance) {
       projectId = project.id;
       baseUrl ||= (project.sharedSteps as any)?.baseUrl || (project.repoUrl && !isLikelyGitRepoUrl(project.repoUrl) ? project.repoUrl : undefined);
       if (!baseUrl) return reply.code(400).send({ error: "URL-based testing requires an application URL. Use Autonomous Dev for repository-only verification." });
-      try { await validateUrl(baseUrl); } catch { return reply.code(400).send({ error: "Target URL rejected" }); }
+      try { await checkTestTarget(baseUrl); } catch (err: any) { return reply.code(400).send({ error: `Target URL rejected: ${String(err?.message ?? err).slice(0, 200)}` }); }
     } else {
       if (!suiteId) {
         return reply.code(422).send({ error: { fieldErrors: { suiteId: ["suiteId is required"] } } });
@@ -101,7 +101,7 @@ export default async function qaAgentRoutes(app: FastifyInstance) {
       },
     });
 
-    await enqueueOperatorJob(job.id);
+    await enqueueOperatorJob(job.id, { kind: "root", actor: { type: "user", id: userId }, origin: autonomous ? "autonomous" : "manual" });
 
     return reply.send({
       job: {

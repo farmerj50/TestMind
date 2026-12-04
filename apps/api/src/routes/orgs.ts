@@ -22,6 +22,9 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../prisma.js";
 import type { OrgRole } from "@prisma/client";
+import { admitSeat } from "../lib/licensing/seats.js";
+import { EntitlementError } from "../lib/licensing/mode.js";
+import { acceptInvite, activeInviteWhere, createInvite, InviteError, revokeInvite, type VerifiedEmailLookup } from "../lib/org-invites.js";
 
 // ── Permission helpers ────────────────────────────────────────────────────────
 
@@ -69,7 +72,7 @@ const addProjectSchema = z.object({
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 
-export default async function orgRoutes(app: FastifyInstance) {
+export default async function orgRoutes(app: FastifyInstance, opts: { verifiedEmails?: VerifiedEmailLookup } = {}) {
 
   // POST /orgs — create organization
   app.post("/orgs", async (req, reply) => {
@@ -150,7 +153,11 @@ export default async function orgRoutes(app: FastifyInstance) {
     const userRole = org.members.find((m) => m.userId === userId)?.role ?? null;
     if (!userRole) return reply.code(403).send({ error: "You are not a member of this organization" });
 
-    return reply.send({ ...org, currentUserRole: userRole });
+    // Active invitations appear as pending entries (userId "pending:<email>" is the web UI's display
+    // contract). The invite token is never returned here.
+    const invites = await prisma.organizationInvite.findMany({ where: activeInviteWhere(org.id), orderBy: { createdAt: "asc" } });
+    const pending = invites.map((i) => ({ id: i.id, orgId: org.id, userId: `pending:${i.email}`, role: i.role, invitedBy: i.invitedBy, inviteEmail: i.email, joinedAt: i.createdAt, pending: true, expiresAt: i.expiresAt }));
+    return reply.send({ ...org, members: [...org.members, ...pending], currentUserRole: userRole });
   });
 
   // DELETE /orgs/:slug — delete org (owner only)
@@ -210,22 +217,28 @@ export default async function orgRoutes(app: FastifyInstance) {
       });
       if (existing) return reply.code(409).send({ error: "User is already a member" });
 
-      const member = await prisma.organizationMember.create({
-        data: { orgId: org.id, userId: body.userId, role: body.role, invitedBy: userId },
-      });
-      return reply.code(201).send(member);
+      // Seat admission (licensing): observe by default; blocks only in enforce mode.
+      try {
+        const member = await admitSeat(org.id, { type: "user", id: userId }, (tx) => tx.organizationMember.create({
+          data: { orgId: org.id, userId: body.userId!, role: body.role, invitedBy: userId },
+        }));
+        return reply.code(201).send(member);
+      } catch (err) {
+        if (err instanceof EntitlementError) return reply.code(403).send({ error: err.message, code: err.code });
+        throw err;
+      }
     } else {
-      // Pending invite by email (user accepts when they log in)
-      const member = await prisma.organizationMember.create({
-        data: {
-          orgId: org.id,
-          userId: `pending:${body.inviteEmail}`, // placeholder until claimed
-          role: body.role,
-          invitedBy: userId,
-          inviteEmail: body.inviteEmail,
-        },
-      });
-      return reply.code(201).send({ ...member, pending: true, inviteEmail: body.inviteEmail });
+      // Email invitation: a real OrganizationInvite (holds a seat while active). The token is
+      // returned ONCE for the admin to share; the invitee accepts at POST /orgs/invites/accept.
+      try {
+        const { invite, token } = await admitSeat(org.id, { type: "user", id: userId }, (tx) => createInvite(tx, { orgId: org.id, email: body.inviteEmail!, role: body.role, invitedBy: userId }));
+        reply.header("Cache-Control", "no-store");
+        return reply.code(201).send({ id: invite.id, orgId: org.id, userId: `pending:${invite.email}`, role: invite.role, inviteEmail: invite.email, pending: true, expiresAt: invite.expiresAt, inviteToken: token });
+      } catch (err) {
+        if (err instanceof EntitlementError) return reply.code(403).send({ error: err.message, code: err.code });
+        if (err instanceof InviteError) return reply.code(err.status).send({ error: err.message, code: err.code });
+        throw err;
+      }
     }
   });
 
@@ -267,7 +280,11 @@ export default async function orgRoutes(app: FastifyInstance) {
     if (!canManageMembers(callerRole)) return reply.code(403).send({ error: "Admin or owner required" });
 
     const target = await prisma.organizationMember.findUnique({ where: { id: req.params.memberId } });
-    if (!target || target.orgId !== org.id) return reply.code(404).send({ error: "Member not found" });
+    if (!target || target.orgId !== org.id) {
+      // Pending entries are invitations: removing one revokes it.
+      if (await revokeInvite({ orgId: org.id, inviteId: req.params.memberId, actorId: userId })) return reply.send({ ok: true, revokedInvite: true });
+      return reply.code(404).send({ error: "Member not found" });
+    }
     if (target.role === "owner") return reply.code(403).send({ error: "Cannot remove the owner" });
     if (target.userId === userId) return reply.code(400).send({ error: "Cannot remove yourself — transfer ownership first" });
 
@@ -318,5 +335,20 @@ export default async function orgRoutes(app: FastifyInstance) {
 
     await prisma.project.update({ where: { id: project.id }, data: { orgId: null } });
     return reply.send({ ok: true });
+  });
+
+  // POST /orgs/invites/accept - signed-in invitee presents the invite token.
+  app.post("/orgs/invites/accept", async (req, reply) => {
+    const { userId } = (req as any).auth ?? {};
+    if (!userId) return reply.code(401).send({ error: "Authentication required" });
+    const body = z.object({ token: z.string().min(10).max(200) }).safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "token is required" });
+    try {
+      const member = await acceptInvite({ token: body.data.token!, userId, lookup: opts.verifiedEmails });
+      return reply.code(201).send({ ok: true, orgId: member.orgId, role: member.role });
+    } catch (err) {
+      if (err instanceof InviteError) return reply.code(err.status).send({ error: err.message, code: err.code });
+      throw err;
+    }
   });
 }

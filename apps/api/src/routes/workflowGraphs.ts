@@ -93,7 +93,7 @@ export async function workflowGraphRoutes(app: FastifyInstance) {
     if (!run.operatorJobId || !['queued', 'running'].includes(run.status) || (run.version?.snapshotJson as any)?.workflowType !== 'graph') return reply.code(409).send({ error: 'Only an unfinished graph run can resume' });
     const queued = await operatorQueue.getJob(run.operatorJobId);
     if (queued && await queued.getState() === 'failed') await queued.retry();
-    else if (!queued) await enqueueOperatorJob(run.operatorJobId, { durable: true });
+    else if (!queued) await enqueueOperatorJob(run.operatorJobId, { kind: "resume" }, { durable: true });
     return { status: 'queued' };
   });
   app.post('/workflows/runs/:id/nodes/:nodeId/retry', async (req, reply) => {
@@ -130,7 +130,7 @@ export async function workflowGraphRoutes(app: FastifyInstance) {
     });
     const queued = await operatorQueue.getJob(run.operatorJobId);
     if (queued && await queued.getState() === 'failed') await queued.retry();
-    else if (!queued) await enqueueOperatorJob(run.operatorJobId, { durable: true });
+    else if (!queued) await enqueueOperatorJob(run.operatorJobId, { kind: "resume" }, { durable: true });
     return { status: 'queued' };
   });
 }

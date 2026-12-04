@@ -28,6 +28,7 @@ export function isRepairFailed(error: string | null | undefined): boolean {
 
 type HealingDb = {
   testHealingAttempt: {
+    findMany(args: { where: any; select: { id: true; response: true } }): Promise<Array<{ id: string; response?: unknown }>>;
     updateMany(args: { where: any; data: any }): Promise<{ count: number }>;
   };
 };
@@ -40,17 +41,26 @@ export async function finalizeRepairVerification(
   db: HealingDb,
   attemptIds: string[],
   summary: VerificationSummary,
-  opts: { runSucceeded?: boolean; detail?: string } = {},
+  opts: { runSucceeded?: boolean; detail?: string; rollback?: (attemptIds: string[]) => Promise<unknown> } = {},
 ): Promise<"succeeded" | typeof REPAIR_FAILED> {
   const ok = opts.runSucceeded !== false && verificationPassed(summary);
   if (!attemptIds.length) return ok ? "succeeded" : REPAIR_FAILED;
+  const rows = await db.testHealingAttempt.findMany({ where: { id: { in: attemptIds }, status: { in: ['succeeded', 'needs_review'] } }, select: { id: true, response: true } });
+  const legacyIds = rows.filter(row => !(row.response as any)?.staged && (row.response as any)?.rerunQueued !== false).map(row => row.id);
+  if (!legacyIds.length) return ok ? 'succeeded' : REPAIR_FAILED;
   const executionAfter = summary ? { executionAfter: summary as any } : {};
   await db.testHealingAttempt.updateMany({
     // Never resurrect an attempt that already failed or was skipped.
-    where: { id: { in: attemptIds }, status: { in: ["succeeded", "needs_review", "running", "queued"] } },
+    where: { id: { in: legacyIds }, status: { in: ['succeeded', 'needs_review'] } },
     data: ok
       ? { ...executionAfter, status: "succeeded", error: null }
       : { ...executionAfter, status: "failed", error: `${REPAIR_FAILED}: ${(opts.detail ?? describeVerification(summary)).slice(0, 900)}` },
   });
+  if (!ok) {
+    // A failed repair must not stay applied: restore the original spec (where the patch is still
+    // in place) and record the rollback on the attempt. Best-effort - never masks the outcome.
+    const rollback = opts.rollback ?? (async (ids: string[]) => (await import("./repair-rollback.js")).rollbackFailedRepairs(ids));
+    await rollback(legacyIds).catch((err) => console.warn("[repair-verification] rollback failed", err));
+  }
   return ok ? "succeeded" : REPAIR_FAILED;
 }

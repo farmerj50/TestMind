@@ -376,7 +376,7 @@ export default async function ciRoutes(app: FastifyInstance) {
       apiFixtures: [],
       authSessionId: body.authSessionId,
       apiSpecId: body.apiSpecId,
-    });
+    }, { kind: "root", actor: { type: "system", id: `ci-api-key:${auth.projectId}` }, origin: "api" });
 
     return reply.code(201).send({
       scanId: job.id,

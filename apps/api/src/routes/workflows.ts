@@ -131,6 +131,7 @@ async function getOwnedWorkflow(id: string, userId: string) {
 
 async function startWorkflowRun(workflow: any, runId: string, userId: string, approvedBy?: string | null) {
   const pinnedRun = await prisma.workflowRun.findUnique({ where: { id: runId }, include: { version: true } });
+  const initiatorId = pinnedRun?.requestedBy ?? userId;
   if (pinnedRun?.version) {
     workflow = { ...workflow, ...(pinnedRun.version.snapshotJson as any) };
     workflow.environment = workflow.environmentId ? await prisma.environment.findFirst({ where: { id: workflow.environmentId, projectId: workflow.projectId } }) : null;
@@ -152,7 +153,7 @@ async function startWorkflowRun(workflow: any, runId: string, userId: string, ap
         projectId: workflow.projectId,
         type: jobType as any,
         objective: `Workflow: ${workflow.name}`,
-        requestedBy: userId,
+        requestedBy: initiatorId,
         environmentId: workflow.environmentId ?? undefined,
         contextJson: {
           ...config,
@@ -184,7 +185,7 @@ async function startWorkflowRun(workflow: any, runId: string, userId: string, ap
   });
 
   try {
-    await enqueueOperatorJob(job.id, { durable: workflowType === 'graph' });
+    await enqueueOperatorJob(job.id, { kind: "root", actor: { type: "user", id: initiatorId }, origin: "workflow" }, { durable: workflowType === 'graph' });
   } catch (err: any) {
     const failedRun = await prisma.workflowRun.update({
       where: { id: runId },

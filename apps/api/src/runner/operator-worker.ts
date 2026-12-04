@@ -27,6 +27,7 @@ import {
 import {
   computeApplicationModelUpdate,
   normalizeApplicationModel,
+  verifiedDeclaredRoutes,
   normalizeRouteHint,
   upsertTestLink,
 } from '../lib/application-model.js';
@@ -41,8 +42,12 @@ import { requiresAutonomousScanApproval } from '../lib/security-approval-policy.
 import { normalizeOpenSourceToolIds } from '../security/open-source-tools.js';
 import { REPORT_ROOT } from '../lib/storageRoots.js';
 import { validateUrl } from '../lib/safe-fetch.js';
+import { checkTestTarget, checkRequestUrl } from '../lib/outbound-policy.js';
+import { startEgressProxy } from '../lib/egress-proxy.js';
 import { computeCrawlKnowledgeUpdate, refreshStoryEvidence, incrementalSeedRoutes, routeClaimsFromTitles, type KnowledgeDiff } from '../lib/app-knowledge.js';
-import { getProjectKnowledge, loadKnowledgeInputs, loadPlanInputs, recordUserStory, inspectRepository, resolveLocalRepository, recordDeclaredRoutes, recordFailureInvestigations, recordRepairOutcome } from '../lib/app-knowledge-store.js';
+import { independentRouteClaims } from '../lib/route-evidence.js';
+import { getProjectKnowledge, loadKnowledgeInputs, loadPlanInputs, recordUserStory, inspectRepository, resolveLocalRepository, recordDeclaredRoutes, declaredFingerprint, recordFailureInvestigations, recordRepairOutcome } from '../lib/app-knowledge-store.js';
+import { githubIdentity, identityOfLocalCheckout, verifyRepositoryForProject, type RepositoryIdentity } from '../lib/repository-identity.js';
 import { finalizeRepairVerification, describeVerification, REPAIR_FAILED } from '../lib/repair-verification.js';
 import { buildQePlan, gateSuiteTests, grepInvertFor, testTitlesInSpec, type QePlan } from '../lib/qe-plan.js';
 import { QE_AUTH_ENV, generateQeSuite } from '../testmind/pipeline/qe-codegen.js';
@@ -51,7 +56,9 @@ import { classifyFailure, decideRepair, repairPreservesObjective, type FailureIn
 import { investigateFailure } from '../lib/investigator.js';
 import { eligibleForCodeFix, isCodeFixConfig, appCodeFixEnabled, APP_CODE_FIX_DISABLED_REASON } from '../lib/qe-codefix.js';
 import { createCodeFixProposal } from '../lib/qe-codefix-store.js';
-import { operatorQueue } from './queue.js';
+import { operatorQueue, enqueueOperatorJob } from './queue.js';
+import { isRunnerSetupFailure, resolveOperatorQaBaseUrl } from './operator-qa-policy.js';
+import { securityApprovalRequester } from '../lib/security-job-approval.js';
 import {
   QeStageError,
   qeContextOf,
@@ -87,6 +94,8 @@ type OpJobCtx = {
   type: string;
   contextJson: unknown;
   requestedBy: string | null;
+  /** Platform attribution: 'service' for jobs started by a machine principal via /v1. */
+  actorType?: string | null;
 };
 
 /**
@@ -105,7 +114,7 @@ export const operatorWorker = new Worker(
 
     const opJob = await prisma.operatorJob.findUnique({
       where: { id: operatorJobId },
-      select: { id: true, projectId: true, type: true, status: true, contextJson: true, requestedBy: true },
+      select: { id: true, projectId: true, type: true, status: true, contextJson: true, requestedBy: true, actorType: true },
     });
 
     if (!opJob) throw new Error(`OperatorJob ${operatorJobId} not found`);
@@ -602,13 +611,15 @@ async function createAutonomousRun(
         generatedDir: opts.generatedDir,
         disableAutoSelfHeal: true,
         enableGitHubWriteback: ctx.enableGitHubWriteback === true,
+        // Workflow-scoped runs keep the workflow environment policy (validateWorkflowTarget).
+        ...(ctx.workflowParentId ? {} : { targetPolicy: 'test_target' }),
       },
     },
   });
 
   await prisma.operatorTask.update({ where: { id: task.id }, data: { testRunId: run.id } });
   await enqueueRun(run.id, {
-    ...((opJob.contextJson as any)?.workflowParentId ? { workflowRunId: (opJob.contextJson as any).workflowParentId } : {}),
+    ...((opJob.contextJson as any)?.workflowParentId ? { workflowRunId: (opJob.contextJson as any).workflowParentId } : { targetPolicy: 'test_target' as const }),
     projectId: opJob.projectId,
     adapterId: opts.adapterId,
     baseUrl: opts.baseUrl,
@@ -620,7 +631,7 @@ async function createAutonomousRun(
     ...(opts.grepInvert ? { grepInvert: opts.grepInvert } : {}),
     timeoutMs: 12 * 60 * 1000,
     livePreview: true,
-  });
+  }, { kind: "child", rootType: "operator_job", rootId: opJob.id });
 
   return { task, run };
 }
@@ -819,7 +830,7 @@ async function startNextAutonomousRepair(
       testTitle: result.testCase.title,
       baseUrl: state.baseUrl,
       skipAutoRerun: true,
-    });
+    }, { kind: "child", rootType: "operator_job", rootId: opJob.id });
 
     await reDelay(REPAIR_POLL_MS, {
       kind: 'autonomous_qa',
@@ -1261,28 +1272,47 @@ async function qeInspectRunRepository(opJob: OpJobCtx, repo: { url: string; bran
   const jobId = opJob.id;
   let declared: Awaited<ReturnType<typeof inspectRepository>>;
   let label = repo.url;
+  let identity: RepositoryIdentity;
   if (repo.url === 'testmind') {
     const { localTestmindRepoPath } = await import('./dev-agent-worktree.js');
     const root = localTestmindRepoPath();
     if (!root) throw new QeStageError('discovery', 'blocked', 'The "testmind" repository is not available on this server. Give the run a GitHub repository authorized by this project\'s GitHub integration, or test the application URL only.');
+    // Identity comes from the checkout's git origin, never from the name "testmind".
+    identity = await identityOfLocalCheckout(root, repo.url);
     declared = await inspectRepository(root, repo.url);
   } else {
     const { authorizeRunRepository, withRunCheckout } = await import('../lib/qe-run-access.js');
     const auth = await authorizeRunRepository(opJob.projectId, repo.url, repo.branch);
     if (!auth.ok) throw new QeStageError('discovery', 'blocked', `Repository access not authorized: ${(auth as { reason: string }).reason}`);
     label = `${auth.access.owner}/${auth.access.repo}@${auth.access.branch}`;
+    identity = githubIdentity(auth.access.owner, auth.access.repo);
     try {
       declared = await withRunCheckout(jobId, auth.access, (root) => inspectRepository(root, label));
     } catch (err: any) {
       throw new QeStageError('discovery', 'failed', String(err?.message ?? err).slice(0, 600));
     }
   }
-  await recordDeclaredRoutes(opJob.projectId, declared);
+  // Being able to READ a repository does not make it this project's application source. Only a
+  // repository durably bound to this project may write declared routes into its knowledge.
+  const verification = await verifyRepositoryForProject(opJob.projectId, identity);
+  const counts = { uiRouteCount: declared.uiRoutes.length, apiRouteCount: declared.apiRoutes.length, testFileCount: declared.testFiles.length };
+  if (verification.status === 'rejected') {
+    await recordQeArtifact({
+      jobId, stage: 'discovery', type: 'report', path: `qe/${jobId}/repository.json`,
+      meta: { kind: 'repository', repo: label, identityKey: identity.key, verification, recorded: false, inspectedAt: declared.inspectedAt, ...counts },
+    });
+    return `${verification.reason} (${counts.uiRouteCount} UI / ${counts.apiRouteCount} API route(s) inspected, none recorded)`;
+  }
+  const outcome = await recordDeclaredRoutes(opJob.projectId, {
+    ...declared, identityKey: identity.key, projectId: opJob.projectId,
+    verification: { status: 'verified', basis: verification.basis, checkedAt: verification.checkedAt },
+    fingerprint: declaredFingerprint(declared),
+  });
   await recordQeArtifact({
     jobId, stage: 'discovery', type: 'report', path: `qe/${jobId}/repository.json`,
-    meta: { kind: 'repository', repo: label, inspectedAt: declared.inspectedAt, truncated: declared.truncated, uiRoutes: declared.uiRoutes.slice(0, 200), apiRoutes: declared.apiRoutes.slice(0, 300), uiRouteCount: declared.uiRoutes.length, apiRouteCount: declared.apiRoutes.length, testFileCount: declared.testFiles.length, testFiles: declared.testFiles.slice(0, 200) },
+    meta: { kind: 'repository', repo: label, identityKey: identity.key, verification, recorded: outcome, inspectedAt: declared.inspectedAt, truncated: declared.truncated, uiRoutes: declared.uiRoutes.slice(0, 200), apiRoutes: declared.apiRoutes.slice(0, 300), ...counts, testFiles: declared.testFiles.slice(0, 200) },
   });
-  return `repository ${label}: ${declared.uiRoutes.length} UI route(s) and ${declared.apiRoutes.length} API route(s) declared in source, ${declared.testFiles.length} existing test file(s)${declared.truncated ? ' (inspection truncated at file limit)' : ''}`;
+  return `repository ${label} (verified via ${verification.basis}${outcome === 'unchanged' ? ', unchanged since last inspection' : ''}): ${declared.uiRoutes.length} UI route(s) and ${declared.apiRoutes.length} API route(s) declared in source, ${declared.testFiles.length} existing test file(s)${declared.truncated ? ' (inspection truncated at file limit)' : ''}`;
 }
 
 async function qeStart(opJob: OpJobCtx, qe: QeContext, qReDelay: ReDelayFn) {
@@ -1307,7 +1337,7 @@ async function qeStart(opJob: OpJobCtx, qe: QeContext, qReDelay: ReDelayFn) {
 
   const baseUrl = qe.baseUrl ?? '';
   try {
-    await validateUrl(baseUrl);
+    await checkTestTarget(baseUrl);
   } catch (err: any) {
     throw new QeStageError(qe.inputKind === 'repository' ? 'discovery' : 'input', 'failed', `Target URL rejected: ${err?.message ?? String(err)}`);
   }
@@ -1330,8 +1360,8 @@ async function qeStart(opJob: OpJobCtx, qe: QeContext, qReDelay: ReDelayFn) {
   // Routes existing tests target but the Brain has never observed are evidence the route exists;
   // revisiting them lets the crawl ground them in a real observation (bounded with the rest).
   const seedBudget = Math.floor(maxPages / 2);
-  const failingClaims = routeClaimsFromTitles((before.testTitles ?? []).map((t) => t.title));
-  const testedButUnobserved = [...new Set([...failingClaims, ...before.qaFailures.map((f) => f.routeHint), ...before.coverage.map((c) => c.routeHint), ...(before.testRouteClaims ?? []), ...(before.store.declared?.uiRoutes ?? []).map((r) => r.path)])]
+  const failingClaims = independentRouteClaims((before.testTitles ?? []).map((t) => t.title));
+  const testedButUnobserved = [...new Set([...failingClaims, ...before.qaFailures.map((f) => f.routeHint), ...before.coverage.map((c) => c.routeHint), ...(before.testRouteClaims ?? []), ...(verifiedDeclaredRoutes(before.store, opJob.projectId)?.uiRoutes ?? []).map((r) => r.path)])]
     .filter((r) => r.startsWith('/') && !before.store.pages[r]);
   const seedRoutes = scoped ? [] : [...new Set([
     ...incrementalSeedRoutes(before.store, new Set(before.coverage.map((c) => c.routeHint)), new Date().toISOString(), seedBudget),
@@ -1432,7 +1462,7 @@ async function qeStart(opJob: OpJobCtx, qe: QeContext, qReDelay: ReDelayFn) {
   });
   if (qePlan.scenarios.length === 0) throw new QeStageError('plan', 'unverified', 'The planner produced no test cases from the discovered pages');
   const ps = qePlan.summary;
-  const planReason = `${ps.total} scenario(s): ${ps.byStatus.ready} ready (${ps.tiers.P1} P1), ${ps.byStatus.blocked_auth} blocked by authentication, ${ps.byStatus.blocked_unverifiable} unverifiable; ${ps.coverage.missing} missing vs ${ps.coverage.existing} existing coverage; ${ps.risk.destructive + ps.risk.sensitive} with side effects (${ps.needsApproval} executable now need approval)`;
+  const planReason = `${ps.total} scenario(s): ${ps.byStatus.ready} ready (${ps.tiers.P1} P1), ${ps.byStatus.blocked_auth} blocked by authentication, ${ps.byStatus.blocked_unverifiable} unverifiable; ${ps.coverage.missing} missing vs ${ps.coverage.existing} existing coverage; ${ps.risk.destructive + ps.risk.sensitive} with side effects (${ps.needsApproval} executable now need approval)${ps.unverifiedRoutes?.length ? `; ${ps.unverifiedRoutes.length} route(s) not planned - no evidence they exist (redirect/SPA fallback)` : ''}${ps.ignoredDeclaredRoutes ? `; ${ps.ignoredDeclaredRoutes} declared route(s) ignored - repository not verified for this project` : ''}`;
 
   if (qe.planReview) {
     await finishStage(jobId, 'plan', 'succeeded', `${planReason}. Held for plan review before generation.`);
@@ -1834,7 +1864,7 @@ async function runQaJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
 
   const project = await prisma.project.findUnique({
     where: { id: opJob.projectId },
-    select: { repoUrl: true, ownerId: true },
+    select: { repoUrl: true, ownerId: true, sharedSteps: true },
   });
   const explicitMode = ctx.mode as string | undefined;
   const inferredMode = explicitMode ?? (isLikelyGitRepoUrl(project?.repoUrl) ? 'regular' : 'ai');
@@ -1849,10 +1879,22 @@ async function runQaJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
     envBaseUrl = env?.baseUrl || undefined;
   }
 
-  const inferredBaseUrl: string | undefined =
-    envBaseUrl ||
-    ctx.baseUrl ||
-    (!isLikelyGitRepoUrl(repoUrl) && /^https?:\/\//i.test(repoUrl) ? repoUrl : undefined);
+  const inferredBaseUrl = resolveOperatorQaBaseUrl({
+    environmentBaseUrl: envBaseUrl,
+    contextBaseUrl: typeof ctx.baseUrl === 'string' ? ctx.baseUrl : undefined,
+    sharedStepsBaseUrl: typeof (project?.sharedSteps as any)?.baseUrl === 'string'
+      ? (project?.sharedSteps as any).baseUrl
+      : undefined,
+    repoUrl,
+  });
+  // Suite executions against an application URL obey the central test-target policy (same rule as
+  // autonomous QE). Workflow children keep the workflow environment policy; a git-repo suite with
+  // no app URL runs against its own Playwright webServer as before.
+  const enforceTargetPolicy = !!inferredBaseUrl && !ctx.workflowParentId;
+  if (enforceTargetPolicy) {
+    try { await checkTestTarget(inferredBaseUrl!); }
+    catch (err: any) { throw new Error(`Outbound policy rejected the test target: ${err?.message ?? String(err)}`); }
+  }
 
   const task = await prisma.operatorTask.create({
     data: {
@@ -1869,7 +1911,7 @@ async function runQaJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
       projectId: opJob.projectId,
       status: 'queued',
       trigger: 'operator',
-      paramsJson: { ...ctx, mode: inferredMode, baseUrl: inferredBaseUrl },
+      paramsJson: { ...ctx, mode: inferredMode, baseUrl: inferredBaseUrl, ...(enforceTargetPolicy ? { targetPolicy: 'test_target' } : {}) },
     },
   });
 
@@ -1941,10 +1983,11 @@ async function runQaJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
     ...(ctx.workflowParentId ? { workflowRunId: ctx.workflowParentId } : {}),
     baseUrl: inferredBaseUrl,
     mode: inferredMode as 'regular' | 'ai',
+    ...(enforceTargetPolicy ? { targetPolicy: 'test_target' as const } : {}),
     file: resolvedFile,
     grep: ctx.grep,
     timeoutMs: 12 * 60 * 1000, // QA agent runs need more time than the 30s worker default
-  });
+  }, { kind: "child", rootType: "operator_job", rootId: opJob.id });
 
   const deadline = Date.now() + 15 * 60 * 1000;
   await checkOrDelayRun(run.id, task.id, opJob.id, deadline, reDelay);
@@ -2046,7 +2089,7 @@ async function runQaJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
         file: resolvedFile,
         grep: ctx.grep as string | undefined,
         timeoutMs: 12 * 60 * 1000,
-      });
+      }, { kind: "child", rootType: "operator_job", rootId: opJob.id });
 
       const retestDeadline = Date.now() + 15 * 60 * 1000;
       await checkOrDelayRun(retestRun.id, retestTask.id, opJob.id, retestDeadline, reDelay);
@@ -2158,6 +2201,9 @@ async function runQaJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
     console.log(
       `[operator-worker] qa: ${blocked.length} blocked failure(s) (infra/env) for run ${run.id}`
     );
+    if (blocked.length === classifications.length) {
+      throw new Error(`Runner setup/infrastructure failure: ${blocked[0]?.message ?? 'test execution could not start'}`);
+    }
   }
 }
 
@@ -2186,8 +2232,7 @@ async function classifyRunFailures(runId: string): Promise<FailureClassification
       msg.includes('strict mode violation');
 
     const likelyInfra =
-      msg.includes('no tests found') ||
-      msg.includes('no test files found') ||
+      isRunnerSetupFailure(r.message) ||
       msg.includes('timeout') ||
       msg.includes('net::') ||
       msg.includes('econnrefused') ||
@@ -2372,7 +2417,7 @@ async function runRepairJob(opJob: OpJobCtx, reDelay: ReDelayFn): Promise<{ heal
         totalFailed: failingResults.length,
         testTitle: r.testCase?.title ?? undefined,
         baseUrl,
-      }).then(() => {
+      }, { kind: "child", rootType: "operator_job", rootId: opJob.id }).then(() => {
         console.log(
           `[operator-worker] repair: enqueued self-heal for "${r.testCase?.title}" (attempt ${healAttempts[i].id}, task ${repairTasks[i].id})`
         );
@@ -2526,7 +2571,16 @@ async function discoverAndPlan(opJob: OpJobCtx, opts: {
   });
 
   // ── Step 1: Playwright crawl ───────────────────────────────────────────────
-  let graphOptions = { signal: AbortSignal.timeout(AUTONOMOUS_RUN_TIMEOUT_MS), validateRequest: async (url: string) => { await validateUrl(url); } };
+  // Crawls are held to the test-target policy: the entry URL is checked, every request is checked
+  // in the route guard, and the browser is forced through the egress proxy, which also covers
+  // redirect hops (route handlers never see them) and pins each connection to the checked address.
+  let egress: Awaited<ReturnType<typeof startEgressProxy>> | null = null;
+  let graphOptions: { signal: AbortSignal; validateRequest: (url: string) => Promise<void>; proxyServer?: string } = { signal: AbortSignal.timeout(AUTONOMOUS_RUN_TIMEOUT_MS), validateRequest: async (url: string) => { await checkRequestUrl(url); } };
+  if (!ctx.workflowParentId) {
+    await checkTestTarget(baseUrl);
+    egress = await startEgressProxy();
+    graphOptions.proxyServer = egress.url;
+  }
   if (ctx.workflowParentId) {
     const { authorizedWorkflowContext } = await import('../lib/workflow-execution-policy.js');
     const { validateWorkflowTarget } = await import('../lib/workflow-http.js');
@@ -2534,7 +2588,9 @@ async function discoverAndPlan(opJob: OpJobCtx, opts: {
     await validateWorkflowTarget(baseUrl, scope.environment);
     graphOptions = { signal: AbortSignal.timeout(AUTONOMOUS_RUN_TIMEOUT_MS), validateRequest: async (url: string) => { await validateWorkflowTarget(url, scope.environment ?? { baseUrl }); } };
   }
-  const { routes, forms, scans, apis: observedApiCalls, thirdPartyHosts, redirects, attempted } = await discoverSite(baseUrl, opts.seedRoutes ?? [], { cookieString, maxPages: isCredentialRef(ctx.qe?.credentialRef) ? Math.max(1, Math.ceil(maxPages / 2)) : maxPages, ...graphOptions });
+  const closeEgress = async () => { const e = egress; egress = null; if (e) await e.close().catch(() => {}); };
+  const { routes, forms, scans, apis: observedApiCalls, thirdPartyHosts, redirects, attempted } = await discoverSite(baseUrl, opts.seedRoutes ?? [], { cookieString, maxPages: isCredentialRef(ctx.qe?.credentialRef) ? Math.max(1, Math.ceil(maxPages / 2)) : maxPages, ...graphOptions })
+    .catch(async (err) => { await closeEgress(); throw err; });
 
   // ── Project Memory: read prior application-model facts, diff against this cycle's forms.
   // Forms without a routeHint can't be attributed to a page and are skipped. Log/diff only -
@@ -2584,6 +2640,7 @@ async function discoverAndPlan(opJob: OpJobCtx, opts: {
       }
     }
   }
+  await closeEgress();
   const nextApplicationModel = refreshStoryEvidence(knowledge.next, observedAt);
   console.log(
     `[operator-worker] discovery application-model diff for project ${opJob.projectId}:`,
@@ -2811,13 +2868,15 @@ async function runSecurityJob(opJob: OpJobCtx, reDelay: ReDelayFn) {
     safeMode: securityCtx.safeMode,
   });
 
-  if (needsSecurityApproval && opJob.requestedBy) {
+  // Every job whose scan needs approval is gated - with or without a human requester.
+  const approvalRequester = securityApprovalRequester(needsSecurityApproval, opJob);
+  if (approvalRequester) {
     const approval = await prisma.operatorApproval.create({
       data: {
         jobId: opJob.id,
         taskId: task.id,
         actionType: 'security_active_test',
-        requestedBy: opJob.requestedBy,
+        requestedBy: approvalRequester,
         contextJson: {
           prompt: `Run approved security validation (${securityCtx.scanDepth ?? 'standard'} depth, ${securityCtx.environment ?? 'unspecified'} environment) against ${baseUrl}`,
           ...securityCtx,
@@ -2852,7 +2911,7 @@ async function startSecurityScan(
     data: { projectId, status: 'queued', config: securityCtx as any },
   });
 
-  await enqueueSecurityScan({ jobId: scan.id, projectId, ...securityCtx, approvalGranted });
+  await enqueueSecurityScan({ jobId: scan.id, projectId, ...securityCtx, approvalGranted }, { kind: "child", rootType: "operator_job", rootId: jobId });
 
   const deadline = Date.now() + securityCtx.maxDurationMinutes * 60 * 1000 + 60_000;
   await checkOrDelayScan(scan.id, taskId, jobId, deadline, reDelay);
@@ -3033,11 +3092,8 @@ async function recoverQeRunsOnce() {
         await j?.remove();
       },
       enqueue: async (id, phase) => {
-        await operatorQueue.add(
-          'execute',
-          { operatorJobId: id, ...(phase ? { resumePhase: phase as ResumePhase } : {}) } satisfies OperatorJobPayload,
-          { jobId: id, removeOnComplete: true, removeOnFail: false, attempts: 1 }
-        );
+        // Crash recovery re-publishes the SAME already-admitted run: never re-counted.
+        await enqueueOperatorJob(id, { kind: 'resume' }, { recovery: true, ...(phase ? { resumePhase: phase as ResumePhase } : {}) });
       },
     });
     if (ids.length) console.log(`[operator-worker] recovered ${ids.length} Autonomous QE run(s) from DB checkpoint: ${ids.join(', ')}`);

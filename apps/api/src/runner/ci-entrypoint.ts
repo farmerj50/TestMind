@@ -71,7 +71,7 @@ async function main() {
     // NOTE: runner supports file selection via extraGlobs; preserve here for downstream
     // even if current worker ignores it.
     tags: file ? { include: [file] } : undefined,
-  });
+  }, { kind: "root", actor: { type: "system", id: "ci-entrypoint" }, origin: "api" });
 
   console.log(
     JSON.stringify(

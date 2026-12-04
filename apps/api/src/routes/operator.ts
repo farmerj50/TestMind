@@ -5,6 +5,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma.js';
 import { enqueueOperatorJob } from '../runner/queue.js';
 import { publicArtifactReferences } from '../lib/artifact-references.js';
+import { canAccessOperatorJob, serviceJobOversightWhere } from '../lib/authz/job-access.js';
+import { isProjectOwner } from '../lib/project-access.js';
 
 const CreateJobBody = z.object({
   projectId: z.string().min(1),
@@ -153,7 +155,8 @@ export default async function operatorRoutes(app: FastifyInstance) {
 
     const { limit = '20', offset = '0' } = req.query as { limit?: string; offset?: string };
     const jobs = await prisma.operatorJob.findMany({
-      where: { requestedBy: userId },
+      // Own jobs (unchanged) + jobs a service principal started in projects this user oversees.
+      where: { OR: [{ requestedBy: userId }, serviceJobOversightWhere(userId)] },
       include: {
         tasks: {
           select: {
@@ -186,6 +189,9 @@ export default async function operatorRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.flatten() });
 
     const { projectId, type, objective, context } = parsed.data;
+    // Only the project owner may start work on a project (same rule as every other project route).
+    // 404, not 403: the existence of other users' projects is not disclosed.
+    if (!(await isProjectOwner(projectId, userId))) return reply.code(404).send({ error: 'Project not found' });
 
     const job = await prisma.operatorJob.create({
       data: {
@@ -197,7 +203,7 @@ export default async function operatorRoutes(app: FastifyInstance) {
       },
     });
 
-    await enqueueOperatorJob(job.id);
+    await enqueueOperatorJob(job.id, { kind: "root", actor: { type: "user", id: userId }, origin: "autonomous" });
 
     return reply.send({ job: { ...job, tasks: [] } });
   });
@@ -216,7 +222,7 @@ export default async function operatorRoutes(app: FastifyInstance) {
       },
     });
     if (!job) return reply.code(404).send({ error: 'Not found' });
-    if (job.requestedBy !== userId) return reply.code(403).send({ error: 'Forbidden' });
+    if (!(await canAccessOperatorJob(userId, job, 'operator'))) return reply.code(403).send({ error: 'Forbidden' });
 
     // Extract rollup from contextJson._rollup (written by finalizeJob)
     const rollup = (job.contextJson as any)?._rollup ?? null;
@@ -231,7 +237,7 @@ export default async function operatorRoutes(app: FastifyInstance) {
 
     const { status = 'pending' } = req.query as { status?: string };
     const approvals = await prisma.operatorApproval.findMany({
-      where: { status: status as any, job: { requestedBy: userId } },
+      where: { status: status as any, job: { OR: [{ requestedBy: userId }, serviceJobOversightWhere(userId)] } },
       include: {
         job: { select: { id: true, projectId: true, type: true, objective: true } },
       },
@@ -248,10 +254,10 @@ export default async function operatorRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const existing = await prisma.operatorApproval.findUnique({
       where: { id },
-      include: { job: { select: { requestedBy: true } } },
+      include: { job: { select: { requestedBy: true, actorType: true, projectId: true } } },
     });
     if (!existing) return reply.code(404).send({ error: 'Not found' });
-    if (existing.job.requestedBy !== userId) return reply.code(403).send({ error: 'Forbidden' });
+    if (!(await canAccessOperatorJob(userId, existing.job, 'operator'))) return reply.code(403).send({ error: 'Forbidden' });
     if (existing.status !== 'pending') return reply.code(409).send({ error: `Approval already ${existing.status}` });
 
     const claimed = await prisma.operatorApproval.updateMany({
@@ -271,10 +277,10 @@ export default async function operatorRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const existing = await prisma.operatorApproval.findUnique({
       where: { id },
-      include: { job: { select: { requestedBy: true } } },
+      include: { job: { select: { requestedBy: true, actorType: true, projectId: true } } },
     });
     if (!existing) return reply.code(404).send({ error: 'Not found' });
-    if (existing.job.requestedBy !== userId) return reply.code(403).send({ error: 'Forbidden' });
+    if (!(await canAccessOperatorJob(userId, existing.job, 'operator'))) return reply.code(403).send({ error: 'Forbidden' });
     if (existing.status !== 'pending') return reply.code(409).send({ error: `Approval already ${existing.status}` });
 
     const claimed = await prisma.operatorApproval.updateMany({

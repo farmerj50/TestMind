@@ -1,6 +1,15 @@
 // apps/api/src/runner/queue.ts
+//
+// THE ONLY place BullMQ queues are constructed and written to (a static test enforces this).
+// Every work-starting publication goes through the licensing admission gate
+// (lib/licensing/admission.ts) with EXPLICIT attribution: callers must say whether the work is a
+// new root, a child of an admitted root, or a resume of the same admitted source. Infrastructure
+// publications that start no billable work (allure post-processing of an existing run, schedule
+// registration) are classified explicitly below.
 import { Queue } from 'bullmq';
 import { createQueueRedisConnection } from './redis.js';
+import { admitAndPublish, type Metering, type Publisher, type PublishSpec } from '../lib/licensing/admission.js';
+export type { Metering } from '../lib/licensing/admission.js';
 
 // What the worker expects to receive:
 export type RunPayload = {
@@ -26,6 +35,8 @@ export type RunPayload = {
   baseUrl?: string;
   localRepoRoot?: string;
   timeoutMs?: number;
+  /** "test_target": the worker re-checks the target and forces browser egress through the policy proxy. */
+  targetPolicy?: "test_target";
 };
 
 export type SelfHealPayload = {
@@ -83,6 +94,7 @@ export const operatorQueue = createQueue<OperatorJobPayload>('operator-jobs');
 
 export type ScheduleTriggerPayload = { scheduleId: string; projectId: string };
 export const scheduleQueue = createQueue<ScheduleTriggerPayload>('schedule-trigger');
+export const agentQueue = createQueue('agent-sessions');
 
 export type SecurityResumeCtx = {
   baseUrl: string;
@@ -118,47 +130,78 @@ export type OperatorJobPayload = {
   resumePhase?: ResumePhase;
 };
 
-export async function enqueueOperatorJob(operatorJobId: string, options?: { durable?: boolean }) {
-  return operatorQueue.add(
-    'execute',
-    { operatorJobId } satisfies OperatorJobPayload,
-    {
-      jobId: operatorJobId,
-      removeOnComplete: options?.durable ? false : true,
-      removeOnFail: false,
-      attempts: options?.durable ? 1 : 2,
-      backoff: { type: 'exponential', delay: 15_000 },
-    }
-  );
+// -- Gate plumbing --------------------------------------------------------------
+
+const QUEUES: Record<string, Queue> = {
+  'operator-jobs': operatorQueue as Queue,
+  'test-runs': runQueue,
+  'self-heal': healingQueue,
+  'security-scan': securityQueue as Queue,
+  'agent-sessions': agentQueue,
+};
+
+/** Publishes outbox specs to BullMQ. Every spec carries a deterministic jobId, so republishing is idempotent. */
+export const queuePublisher: Publisher = {
+  async publish(spec: PublishSpec) {
+    const q = QUEUES[spec.queue];
+    if (!q) throw new Error(`Unknown queue ${spec.queue}`);
+    await q.add(spec.name, spec.data as any, spec.opts as any);
+  },
+  async exists(spec: PublishSpec) {
+    const q = QUEUES[spec.queue];
+    const jobId = (spec.opts as { jobId?: string }).jobId;
+    return !!(q && jobId && (await q.getJob(jobId)));
+  },
+};
+
+function requireMetering(metering: Metering | undefined, what: string): Metering {
+  if (!metering || typeof metering !== 'object' || !('kind' in metering)) throw new Error(`${what}: explicit metering attribution is required`);
+  return metering;
 }
 
-// helper the route will call:
-export async function enqueueRun(runId: string, payload: RunPayload) {
-  return runQueue.add(
-    'execute',
-    { runId, payload },
-    {
-      jobId: runId,
-      removeOnComplete: payload.workflowRunId ? false : true,
-      removeOnFail: false,
-      attempts: payload.workflowRunId ? 1 : 3,
-      backoff: { type: 'exponential', delay: 30_000 },
-    }
-  );
+/** Outbox publication spec for an operator job (used by enqueueOperatorJob and by in-transaction admission). */
+export function operatorJobPublishSpec(operatorJobId: string, options?: { durable?: boolean; resumePhase?: ResumePhase; recovery?: boolean }): PublishSpec {
+  return {
+    queue: 'operator-jobs', name: 'execute',
+    data: { operatorJobId, ...(options?.resumePhase ? { resumePhase: options.resumePhase } : {}) } satisfies OperatorJobPayload,
+    opts: options?.resumePhase || options?.recovery
+      ? { jobId: operatorJobId, removeOnComplete: true, removeOnFail: false, attempts: 1 }
+      : { jobId: operatorJobId, removeOnComplete: options?.durable ? false : true, removeOnFail: false, attempts: options?.durable ? 1 : 2, backoff: { type: 'exponential', delay: 15_000 } },
+  };
 }
 
-export async function enqueueSelfHeal(payload: SelfHealPayload) {
-  return healingQueue.add('heal', payload, {
-    removeOnComplete: true,
-    removeOnFail: false,
-  });
+export async function enqueueOperatorJob(operatorJobId: string, metering: Metering, options?: { durable?: boolean; resumePhase?: ResumePhase; recovery?: boolean }) {
+  const spec = operatorJobPublishSpec(operatorJobId, options);
+  return admitAndPublish({ sourceType: 'operator_job', sourceId: operatorJobId, metering: requireMetering(metering, 'enqueueOperatorJob'), publish: spec }, queuePublisher);
 }
 
-export async function enqueueSecurityScan(payload: SecurityScanPayload) {
-  return securityQueue.add('scan', payload, {
-    removeOnComplete: true,
-    removeOnFail: false,
-  });
+export async function enqueueRun(runId: string, payload: RunPayload, metering: Metering) {
+  const spec: PublishSpec = {
+    queue: 'test-runs', name: 'execute', data: { runId, payload },
+    opts: { jobId: runId, removeOnComplete: payload.workflowRunId ? false : true, removeOnFail: false, attempts: payload.workflowRunId ? 1 : 3, backoff: { type: 'exponential', delay: 30_000 } },
+  };
+  return admitAndPublish({ sourceType: 'test_run', sourceId: runId, metering: requireMetering(metering, 'enqueueRun'), publish: spec }, queuePublisher);
+}
+
+export async function enqueueSelfHeal(payload: SelfHealPayload, metering: Metering) {
+  const spec: PublishSpec = { queue: 'self-heal', name: 'heal', data: payload, opts: { jobId: `heal-${payload.attemptId}`, removeOnComplete: true, removeOnFail: false } };
+  return admitAndPublish({ sourceType: 'self_heal', sourceId: payload.attemptId, metering: requireMetering(metering, 'enqueueSelfHeal'), publish: spec }, queuePublisher);
+}
+
+export async function enqueueSecurityScan(payload: SecurityScanPayload, metering: Metering) {
+  const spec: PublishSpec = { queue: 'security-scan', name: 'scan', data: payload, opts: { jobId: `scan-${payload.jobId}`, removeOnComplete: true, removeOnFail: false } };
+  return admitAndPublish({ sourceType: 'security_scan', sourceId: payload.jobId, metering: requireMetering(metering, 'enqueueSecurityScan'), publish: spec }, queuePublisher);
+}
+
+export type AgentSessionPayload = { sessionId: string; baseUrl: string; projectId: string | null; userId: string };
+export async function enqueueAgentSession(payload: AgentSessionPayload, metering: Metering) {
+  const spec: PublishSpec = { queue: 'agent-sessions', name: 'start-session', data: payload, opts: { jobId: payload.sessionId, attempts: 3, backoff: { type: 'fixed', delay: 5000 }, removeOnComplete: true, removeOnFail: false } };
+  return admitAndPublish({ sourceType: 'agent_session', sourceId: payload.sessionId, metering: requireMetering(metering, 'enqueueAgentSession'), publish: spec }, queuePublisher);
+}
+
+/** INFRASTRUCTURE: registers a repeatable cron trigger. Starts no work itself - each tick goes through enqueueOperatorJob. */
+export async function registerScheduleTrigger(payload: ScheduleTriggerPayload, repeat: { pattern: string; tz?: string }) {
+  return scheduleQueue.add('scheduled-trigger', payload, { repeat, jobId: `sched-${payload.scheduleId}` });
 }
 
 export type AllureGeneratePayload = {
@@ -171,6 +214,7 @@ export type AllureGeneratePayload = {
   stderrPath: string;
 };
 
+/** INFRASTRUCTURE: report post-processing of an already-admitted run; starts no billable work. */
 export async function enqueueAllureGenerate(payload: AllureGeneratePayload) {
   return allureQueue.add('generate', payload, {
     removeOnComplete: true,
@@ -191,14 +235,11 @@ export type ApiTestRunPayload = {
 };
 
 export const apiTestQueue = createQueue<ApiTestRunPayload>('api-tests');
+QUEUES['api-tests'] = apiTestQueue as Queue;
 
-export async function enqueueApiTestRun(payload: ApiTestRunPayload) {
-  return apiTestQueue.add('api-test-run', payload, {
-    jobId: payload.runId,
-    removeOnComplete: payload.workflowRunId ? false : true,
-    removeOnFail: false,
-    attempts: 1,
-  });
+export async function enqueueApiTestRun(payload: ApiTestRunPayload, metering: Metering) {
+  const spec: PublishSpec = { queue: 'api-tests', name: 'api-test-run', data: payload, opts: { jobId: payload.runId, removeOnComplete: payload.workflowRunId ? false : true, removeOnFail: false, attempts: 1 } };
+  return admitAndPublish({ sourceType: 'api_test', sourceId: payload.runId, metering: requireMetering(metering, 'enqueueApiTestRun'), publish: spec }, queuePublisher);
 }
 
 // ── Evaluation Engine queue (apps/eval-service RAG/LLM metrics) — Phase 1 ──
@@ -209,12 +250,9 @@ export type EvaluationRunPayload = {
 };
 
 export const evaluationQueue = createQueue<EvaluationRunPayload>('evaluation-runs');
+QUEUES['evaluation-runs'] = evaluationQueue as Queue;
 
-export async function enqueueEvaluationRun(payload: EvaluationRunPayload) {
-  return evaluationQueue.add('evaluation-run', payload, {
-    jobId: payload.runId,
-    removeOnComplete: true,
-    removeOnFail: false,
-    attempts: 1,
-  });
+export async function enqueueEvaluationRun(payload: EvaluationRunPayload, metering: Metering) {
+  const spec: PublishSpec = { queue: 'evaluation-runs', name: 'evaluation-run', data: payload, opts: { jobId: payload.runId, removeOnComplete: true, removeOnFail: false, attempts: 1 } };
+  return admitAndPublish({ sourceType: 'evaluation', sourceId: payload.runId, metering: requireMetering(metering, 'enqueueEvaluationRun'), publish: spec }, queuePublisher);
 }

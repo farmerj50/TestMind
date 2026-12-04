@@ -2,7 +2,7 @@ import type { LocatorStore, LocatorPage } from "../../runtime/locator-store.js";
 import type { TestPlan } from "../../core/plan.js";
 import fs from "node:fs";
 import path from "node:path";
-import { normalizeSharedSteps, resolveLocator, semanticKeyFromString, LocatorBucket } from "../../runtime/locator-store.js";
+import { bestPageKey, normalizeSharedSteps, resolveLocator, semanticKeyFromString, LocatorBucket } from "../../runtime/locator-store.js";
 
 type Step =
   | { kind: "goto"; url: string }
@@ -281,7 +281,8 @@ function regionForKind(kind: LocatorKind): Region | undefined {
   return undefined;
 }
 
-function buildResolutionExpression(candidates: string[], kind: LocatorKind): string {
+function buildResolutionExpression(candidates: string[], kind: LocatorKind | "button"): string {
+  if (kind === "button") return `findFirstWorkingLocator(page, { candidates: ${JSON.stringify(candidates)} })`;
   return `findFirstWorkingLocator(page, { candidates: ${JSON.stringify(candidates)}, region: ${JSON.stringify(
     regionForKind(kind)
   )} })`;
@@ -343,6 +344,68 @@ function resolveStepSelector(
   };
   recordMissingLocator(missing);
   return { missing };
+}
+
+/**
+ * Identifiers a field step names, from the planner's selector forms ([name='X'], #X, [id=..],
+ * [data-testid=..], [placeholder=..], [aria-label=..]). "#Your name" is not valid CSS but still
+ * names what was observed ("Your name"), so it is kept as a token.
+ */
+export function fieldIdentifierTokens(selector: string | undefined): string[] {
+  if (!selector) return [];
+  const out: string[] = [];
+  for (const part of selector.split(",")) {
+    const p = part.trim();
+    const attr = p.match(/^\[(?:name|id|data-testid|placeholder|aria-label)\s*=\s*['"]?([^'"\]]+)['"]?\s*\]$/i);
+    const hash = p.match(/^#(.+)$/);
+    const token = (attr?.[1] ?? hash?.[1])?.trim();
+    if (token) out.push(token);
+  }
+  return [...new Set(out)];
+}
+
+const attrValue = (v: string) => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+/**
+ * Runtime candidates for a field whose step selector is not in the locator store: recorded fields
+ * whose key carries the same identifier first, then the identifier tried as every attribute a field
+ * is commonly identified by. A field that truly is not on the page fails at run time with
+ * LOCATOR_RESOLUTION_FAILED - never at generation time.
+ */
+export function fieldControlCandidates(store: LocatorStore, pagePath: string, selector: string | undefined): string[] {
+  const tokens = fieldIdentifierTokens(selector);
+  if (!tokens.length) return [];
+  const key = bestPageKey(store, pagePath);
+  const fields = Object.entries(key ? store.pages?.[key]?.fields ?? {} : {});
+  const recorded = fields.filter(([k]) => tokens.some((t) => { const n = semanticKeyFromString(t); return k === n || k.endsWith(`-${n}`); })).map(([, v]) => v);
+  const byAttribute = tokens.flatMap((t) => [`[data-testid="${attrValue(t)}"]`, `[name="${attrValue(t)}"]`, `[id="${attrValue(t)}"]`, `[aria-label="${attrValue(t)}"]`, `[placeholder="${attrValue(t)}"]`]);
+  return [...new Set([...recorded, ...byAttribute])];
+}
+
+/** A click step that names "the form's submit control" generically rather than a specific element. */
+export function isGenericSubmitSelector(selector: string | undefined): boolean {
+  if (!selector) return false;
+  const parts = selector.split(",").map((p) => p.trim().toLowerCase().replace(/["']/g, "")).filter(Boolean);
+  return parts.length > 0 && parts.every((p) => /^(button|input)\[type=submit\]$/.test(p));
+}
+
+const SUBMIT_VERB = /^(submit|sign-?in|log-?in|login|sign-?up|register|create-account|send|send-reset|reset-password|continue|save|confirm)$/;
+/** Runtime fallbacks, tried after the page's own observed controls (never "any button"). */
+export const GENERIC_SUBMIT_FALLBACKS = ['button[type="submit"]', 'input[type="submit"]', 'form [data-testid*="submit" i]', '[data-testid*="submit" i]'];
+
+/**
+ * Ordered candidates for a page's submit control. Many apps submit through a type="button"
+ * element with a JavaScript handler (no type=submit anywhere), so the page's OBSERVED controls come
+ * first: an explicit submit test id, a recorded "submit" control, then buttons whose own label is a
+ * submit verb (e.g. "Sign In"). Generic type=submit selectors are only fallbacks.
+ */
+export function submitControlCandidates(store: LocatorStore, pagePath: string): string[] {
+  const key = bestPageKey(store, pagePath);
+  const page = key ? store.pages?.[key] : undefined;
+  const entries = [...Object.entries(page?.buttons ?? {}), ...Object.entries(page?.locators ?? {})];
+  const testIdSubmit = entries.filter(([k, v]) => /submit/i.test(k) && /data-testid/i.test(`${k} ${v}`)).map(([, v]) => v);
+  const recordedSubmit = entries.filter(([k]) => k === "submit").map(([, v]) => v);
+  const verbButtons = entries.filter(([k]) => SUBMIT_VERB.test(k.replace(/^button-has-text-/, ""))).map(([, v]) => v);
+  return [...new Set([...testIdSubmit, ...recordedSubmit, ...verbButtons, ...GENERIC_SUBMIT_FALLBACKS])];
 }
 
 function formatMissingLocatorAction(step: Step, detail?: MissingLocatorItem): string {
@@ -441,6 +504,14 @@ function emitAction(step: Step, pagePath: string, locatorStore: LocatorStore): s
       if (resolved.identityMismatch) {
         return formatIdentityMismatchAction(resolved.identityMismatch);
       }
+      const fieldCandidates = resolved.selector ? [] : fieldControlCandidates(locatorStore, pagePath, step.selector);
+      if (!resolved.selector && fieldCandidates.length) {
+        return `{
+  const resolvedLocator = await findFirstWorkingLocator(page, { candidates: ${JSON.stringify(fieldCandidates)} });
+  const locator = resolvedLocator.locator;
+  await locator.fill(${JSON.stringify(step.value)});
+}`;
+      }
       if (!resolved.selector) {
         return formatMissingLocatorAction(step, resolved.missing);
       }
@@ -497,6 +568,17 @@ function emitAction(step: Step, pagePath: string, locatorStore: LocatorStore): s
           return formatIdentityMismatchAction(resolved.identityMismatch);
         }
       }
+      if (!resolved.selector && isGenericSubmitSelector(selectorRaw)) {
+        // Resolve the ACTUAL submit control at run time from observed candidates; if none is present
+        // on the live page, findFirstWorkingLocator fails with LOCATOR_RESOLUTION_FAILED - an observed
+        // failure, never a failure decided at generation time.
+        return `{
+  // Whole page, not the navigation landmark: a form's submit control lives in the form.
+  const resolvedLocator = await findFirstWorkingLocator(page, { candidates: ${JSON.stringify(submitControlCandidates(locatorStore, pagePath))} });
+  const locator = resolvedLocator.locator;
+  await locator.click({ timeout: 10000 });
+}`;
+      }
       if (!resolved.selector) {
         return formatMissingLocatorAction(step, resolved.missing);
       }
@@ -511,8 +593,10 @@ function emitAction(step: Step, pagePath: string, locatorStore: LocatorStore): s
 }`;
       }
       const attempted = resolved.attemptedSelectors ?? [selector];
+      // A resolved button/link control is not necessarily in navigation (forms, dialogs, pages
+      // without a <nav> landmark): search the whole page. Nav-link clicks above keep their scope.
       return `{
-  const resolvedLocator = await ${buildResolutionExpression(attempted, "click")};
+  const resolvedLocator = await ${buildResolutionExpression(attempted, "button")};
   const locator = resolvedLocator.locator;
   await locator.click({ timeout: 10000 });
 }`;
@@ -1022,24 +1106,39 @@ export function emitSpecFile(pagePath: string, tests: TestCase[], options?: { lo
     "  const maxTotalResolveMs = Math.max(perCandidateTimeoutMs, Math.trunc(resolution.maxTotalResolveMs ?? 2500));",
     "  const startedAt = Date.now();",
     "  const failures: string[] = [];",
-    "  for (let i = 0; i < attemptedSelectors.length; i++) {",
-    "    const selector = attemptedSelectors[i];",
-    "    const elapsed = Date.now() - startedAt;",
-    "    const remaining = maxTotalResolveMs - elapsed;",
-    "    if (remaining <= 0) break;",
-    "    const timeout = Math.max(150, Math.min(perCandidateTimeoutMs, remaining));",
-    "    const locator = chooseLocator(page, selector, resolution.region).first();",
-    "    try {",
-    "      await locator.waitFor({ state: 'visible', timeout });",
-    "      return {",
-    "        locator,",
-    "        attemptedSelectors,",
-    "        selectedSelector: selector,",
-    "        selectedIndex: i,",
-    "        resolveTimeMs: Date.now() - startedAt,",
-    "      };",
-    "    } catch (err) {",
-    "      failures.push(`${i}:${selector}:${err instanceof Error ? err.message : String(err)}`);",
+    "  // Prefer the requested landmark - only when the page has one - then the whole page: many apps",
+    "  // have no <nav>/<main> landmarks, and form controls are rarely inside navigation.",
+    "  const scopes: Array<Region | undefined> = [];",
+    "  if (resolution.region && (await regionScope(page, resolution.region).count().catch(() => 0)) > 0) scopes.push(resolution.region);",
+    "  scopes.push(undefined);",
+    "  for (const scope of scopes) {",
+    "    // Instant pass first: the first candidate (in preference order) already visible wins, so a",
+    "    // long candidate list is not exhausted by per-candidate waits on absent selectors.",
+    "    for (let i = 0; i < attemptedSelectors.length; i++) {",
+    "      const locator = chooseLocator(page, attemptedSelectors[i], scope).first();",
+    "      if (await locator.isVisible().catch(() => false)) {",
+    "        return { locator, attemptedSelectors, selectedSelector: attemptedSelectors[i], selectedIndex: i, resolveTimeMs: Date.now() - startedAt };",
+    "      }",
+    "    }",
+    "    const passStartedAt = Date.now();",
+    "    for (let i = 0; i < attemptedSelectors.length; i++) {",
+    "      const selector = attemptedSelectors[i];",
+    "      const remaining = maxTotalResolveMs - (Date.now() - passStartedAt);",
+    "      if (remaining <= 0) break;",
+    "      const timeout = Math.max(150, Math.min(perCandidateTimeoutMs, remaining));",
+    "      const locator = chooseLocator(page, selector, scope).first();",
+    "      try {",
+    "        await locator.waitFor({ state: 'visible', timeout });",
+    "        return {",
+    "          locator,",
+    "          attemptedSelectors,",
+    "          selectedSelector: selector,",
+    "          selectedIndex: i,",
+    "          resolveTimeMs: Date.now() - startedAt,",
+    "        };",
+    "      } catch (err) {",
+    "        failures.push(`${scope ?? 'page'}:${i}:${selector}:${err instanceof Error ? err.message : String(err)}`);",
+    "      }",
     "    }",
     "  }",
     "  throw new Error(",

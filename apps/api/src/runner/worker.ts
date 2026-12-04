@@ -1,4 +1,4 @@
-import { Worker, Job } from 'bullmq';
+import { Worker, Job, UnrecoverableError } from 'bullmq';
 import path from 'path';
 import fs from 'fs/promises';
 import fsSync from 'fs';
@@ -16,13 +16,21 @@ import { scheduleSelfHealingForRun } from './self-heal.js';
 import { finalizeLatestTestState } from './finalize-latest-test-state.js';
 import { readSelfHealPolicy } from '../ai/core/policy.js';
 import { promoteVerifiedLiveSelectors } from '../lib/locator-promotion.js';
+import { finalizeStagedRepair } from '../ai/core/staged-repair.js';
+import { authorizeRepairVerification } from '../ai/core/repair-verification-target.js';
+import { assertNoRepairPublication } from '../ai/core/repair-publication.js';
 import type { RunPayload } from './queue.js';
+import { playwrightFailureKind, runnerArtifactReferences } from './run-reporting.js';
+import { findMissingLocalImports, describeMissingImports } from '../testmind/suite-sync.js';
+import { specBindsTestIdentifier } from './live-preview-guard.js';
 import { resolveAiGeneratedDir, resolveExistingAiTarget } from './ai-run-target.js';
 import { analyzeFailure } from './ai-analysis.js';
 import type { LocatorBucket } from '../testmind/runtime/locator-store.js';
 import { REPORT_ROOT } from '../lib/storageRoots.js';
 import { authorizedWorkflowContext } from '../lib/workflow-execution-policy.js';
 import { validateWorkflowTarget } from '../lib/workflow-http.js';
+import { checkTestTarget, OutboundPolicyError } from '../lib/outbound-policy.js';
+import { startEgressProxy, type EgressProxy } from '../lib/egress-proxy.js';
 import { decryptSecret } from '../lib/crypto.js';
 import { runAdapter } from '../testmind/service.js';
 import { DEFAULT_FRAMEWORK_ID } from '@testmind/core/framework';
@@ -76,6 +84,11 @@ const AI_LIVE_PREVIEW_MARKER = "const LIVE_PREVIEW_ENABLED = process.env.TM_LIVE
 
 function injectLivePreviewHooks(specContent: string): string {
   if (specContent.includes(AI_LIVE_PREVIEW_MARKER)) {
+    return specContent;
+  }
+  // The hooks call test.beforeEach - never inject into a spec without a `test` binding (e.g. QE
+  // specs built on the ./fixtures `qe` fixture), which would write broken code into the suite.
+  if (!specBindsTestIdentifier(specContent)) {
     return specContent;
   }
 
@@ -508,6 +521,7 @@ export const worker = new Worker(
       select: {
         project: { select: { id: true, ownerId: true, repoUrl: true, sharedSteps: true } },
         paramsJson: true,
+        rerunOfId: true,
       },
     });
     if (!run) {
@@ -527,6 +541,21 @@ export const worker = new Worker(
 
     const project = run.project;
     const runParams = (run.paramsJson as Record<string, any> | undefined) ?? undefined;
+    const stagedBinding = runParams?.stagedRepair;
+    const authorizeStaged = async () => {
+      if (!stagedBinding) return;
+      if (payload?.projectId !== project.id || !run.rerunOfId || !payload.file ||
+          payload.file !== runParams?.targetSpec || payload.baseUrl !== runParams?.baseUrl ||
+          payload.livePreview || payload.credentialRef || payload.adapterId !== 'playwright-ts' ||
+          payload.targetPolicy !== 'test_target' || payload.localRepoRoot !== runParams?.localRepoRoot ||
+          payload.genDir || payload.grepInvert || payload.grep !== runParams?.requestedGrep) {
+        throw new Error('Staged verification execution payload does not match its persisted binding');
+      }
+      if (await redis.get(`cancel:run:${runId}`) === '1' || await redis.get(`cancel:run:${run.rerunOfId}`) === '1') throw new Error('Staged verification canceled');
+      await authorizeRepairVerification({ attemptId: stagedBinding.attemptId, projectId: project.id,
+        testCaseId: stagedBinding.testCaseId, originalRunId: run.rerunOfId, baseUrl: payload.baseUrl!,
+        verificationRunId: runId, stagedPath: payload.file });
+    };
     const adapterId =
       typeof payload?.adapterId === "string"
         ? payload.adapterId
@@ -587,6 +616,8 @@ export const worker = new Worker(
     };
     let work = await makeWorkdir();
     let cleanupWork = true;
+    let jobBaseUrlForReporting: string | undefined;
+    let egress: EgressProxy | null = null;
     if (aiMode) {
       work = localRepoRoot ?? resolveRepoRoot();
       cleanupWork = false;
@@ -594,6 +625,7 @@ export const worker = new Worker(
     try {
       const canceledEarly = await redis.get(cancelKey).catch(() => null);
       if (canceledEarly === "1") {
+        if (stagedBinding) throw new Error('Staged verification canceled');
         await prisma.testRun.update({
           where: { id: runId },
           data: {
@@ -604,6 +636,7 @@ export const worker = new Worker(
         });
         return;
       }
+      await authorizeStaged();
       // GitHub token if connected
       const gitAcct = await prisma.gitAccount.findFirst({
         where: { userId: project.ownerId, provider: 'github' },
@@ -692,6 +725,7 @@ export const worker = new Worker(
           }
         }
         absSpecPath = abs;
+        await assertNoRepairPublication(absSpecPath);
         if (aiMode && adapterId === "playwright-ts" && !exactAiTarget) {
           const posix = specPath.replace(/\\/g, "/");
           const marker = "testmind-generated/";
@@ -752,6 +786,7 @@ export const worker = new Worker(
         (runParams?.baseUrl as string | undefined) ??
         projectAppUrl ??
         DEFAULT_BASE_URL;
+      jobBaseUrlForReporting = jobBaseUrl;
       const timeoutMs = payload?.timeoutMs ?? runParams?.timeoutMs ?? 30_000;
       const extraEnv: Record<string, string> = {};
       if (payload?.workflowRunId) {
@@ -759,8 +794,23 @@ export const worker = new Worker(
         await validateWorkflowTarget(jobBaseUrl, context.environment);
         extraEnv.TM_WORKFLOW_ORIGIN = new URL(jobBaseUrl).origin;
       }
+      // Suite executions and autonomous QE runs (targetPolicy=test_target) are held to the central
+      // outbound policy here too, not only at admission: the resolved target is re-checked and every
+      // browser connection is forced through a per-run egress proxy that re-checks each destination.
+      if (payload?.targetPolicy === 'test_target' || runParams?.targetPolicy === 'test_target') {
+        try { await checkTestTarget(jobBaseUrl); }
+        catch (e: any) { if (e instanceof OutboundPolicyError) throw new UnrecoverableError(`Outbound policy rejected the test target: ${e.message}`); throw e; }
+        if (!aiMode && adapterId === 'cucumber-js') throw new UnrecoverableError('Outbound policy: egress enforcement is only available for Playwright runs');
+        egress = await startEgressProxy(stagedBinding ? { onlyOrigin: new URL(jobBaseUrl).origin } : {});
+      }
       extraEnv.PW_BASE_URL = jobBaseUrl;
       extraEnv.TM_BASE_URL = jobBaseUrl;
+      if (stagedBinding) {
+        // A staged fixture verification must not inherit a user's saved production session.
+        extraEnv.E2E_EMAIL = '';
+        extraEnv.E2E_PASS = '';
+        extraEnv.TM_AUTH_STORAGE = path.join(outDir, 'no-auth-state.json');
+      }
       // B4: approved test credentials travel only as ProjectSecret keys; values are decrypted here,
       // for this one test process. Never logged (spawn debug prints args only, not env).
       if (payload?.credentialRef && payload?.projectId) {
@@ -854,6 +904,7 @@ export const worker = new Worker(
         await ensureAiLivePreviewInstrumentation(absSpecPath);
       }
       let exec;
+      let missingDependencyPreflight = false;
       try {
         if (!aiMode && adapterId === "cucumber-js") {
           const cucumberLogLines: string[] = [];
@@ -895,6 +946,16 @@ export const worker = new Worker(
             framework: "none" as const,
           };
         } else {
+          // Pre-execution dependency check: a spec whose local imports (./fixtures, ./pages/...)
+          // do not resolve can never run. Fail fast as a setup error naming the missing modules,
+          // instead of producing per-test "Cannot find module" failures that self-heal would
+          // then try to "repair" by rewriting test code.
+          const preflightTarget = adapterId === "playwright-ts" ? (aiGenDirOverride ?? absSpecPath) : undefined;
+          const missingImports = preflightTarget ? await findMissingLocalImports(preflightTarget).catch(() => []) : [];
+          if (missingImports.length) {
+            missingDependencyPreflight = true;
+            exec = { ok: false, exitCode: 1, stdout: "", stderr: describeMissingImports(missingImports), resultsPath: undefined, framework: "playwright" as const };
+          } else {
           exec = await runTests({
             workdir: runWorkdir,
             jsonOutPath: resultsPath,
@@ -908,7 +969,9 @@ export const worker = new Worker(
             trace: payload?.trace,
             extraEnv,
             configPath: aiMode ? path.join(work, "tm-ai.playwright.config.mjs") : undefined,
+            egressProxy: egress?.url,
           });
+          }
         }
       } catch (err: any) {
         if (abortController.signal.aborted || (await redis.get(cancelKey).catch(() => null)) === "1") {
@@ -949,6 +1012,7 @@ export const worker = new Worker(
       let failed = 0;
       let passed = 0;
       let skipped = 0;
+      const failureMessages: string[] = [];
 
       if (exec.resultsPath) {
         const cases = await parseResults(exec.resultsPath);
@@ -958,6 +1022,7 @@ export const worker = new Worker(
 
         for (const c of cases) {
           if (c.status !== 'failed' && c.status !== 'error') continue;
+          if (c.message) failureMessages.push(c.message);
           if (/toHaveURL/i.test(c.message ?? "")) {
             const navTarget = extractNavTargetFromTitle(c.fullName ?? null);
             if (navTarget) {
@@ -1000,15 +1065,23 @@ export const worker = new Worker(
         await appendMissingLocators(path.join(outDir, 'missing-locators.json'), missingLocators);
 
         await prisma.$transaction(async (db) => {
+          // A staged-repair verification runs the repaired copy from an isolated folder; its result
+          // belongs to the attempt's own test case, never to a new case keyed by the staging path.
+          const stagedRepair = (runParams as any)?.stagedRepair as { testCaseId?: string; testTitle?: string } | undefined;
           for (const c of cases) {
             if (!c.file) continue;
-            const key = `${normalizeSpecFileKey(c.file)}#${c.fullName}`.slice(0, 255);
-
-            const testCase = await db.testCase.upsert({
-              where: { projectId_key: { projectId: project.id, key } },
-              update: { title: c.fullName },
-              create: { projectId: project.id, key, title: c.fullName },
-            });
+            let testCase: { id: string };
+            if (stagedRepair?.testCaseId) {
+              if (c.fullName !== stagedRepair.testTitle) continue;
+              testCase = { id: stagedRepair.testCaseId };
+            } else {
+              const key = `${normalizeSpecFileKey(c.file)}#${c.fullName}`.slice(0, 255);
+              testCase = await db.testCase.upsert({
+                where: { projectId_key: { projectId: project.id, key } },
+                update: { title: c.fullName },
+                create: { projectId: project.id, key, title: c.fullName },
+              });
+            }
 
             await db.testResult.create({
               data: {
@@ -1120,6 +1193,10 @@ export const worker = new Worker(
       }
 
       const ok = failed === 0 && exec.ok;
+      const hasReport = await fs.stat(exec.resultsPath ?? resultsPath).then(() => true).catch(() => false);
+      const failureKind = ok
+        ? undefined
+        : missingDependencyPreflight ? 'infrastructure' as const : playwrightFailureKind([...failureMessages, exec.stderr, exec.stdout]);
       if (ok && aiMode && adapterId === "playwright-ts" && absSpecPath && fileTarget) {
         await syncAiSpecBackToRequestedTarget({
           aiSpecPath: absSpecPath,
@@ -1149,8 +1226,19 @@ export const worker = new Worker(
         data: {
           status: ok ? TestRunStatus.succeeded : TestRunStatus.failed,
           finishedAt: new Date(),
-          summary: JSON.stringify({ framework, parsedCount, passed, failed, skipped }),
+          summary: JSON.stringify({
+            framework,
+            baseUrl: jobBaseUrl,
+            parsedCount,
+            passed,
+            failed,
+            skipped,
+            outcome: ok ? 'passed' : failureKind === 'infrastructure' ? 'error' : 'failed',
+            ...(failureKind ? { failureKind } : {}),
+          }),
           error: ok ? null : (filterRunnerError(exec.stderr) || 'Test command failed'),
+          reportPath: hasReport ? (exec.resultsPath ?? resultsPath) : null,
+          artifactsJson: runnerArtifactReferences(runId, hasReport),
         },
       });
 
@@ -1161,6 +1249,22 @@ export const worker = new Worker(
         console.error(`[worker] finalizeLatestTestState failed for run ${runId}`, err);
       });
 
+      const stagedRepairParams = (runParams as any)?.stagedRepair as { attemptId?: string } | undefined;
+      if (stagedRepairParams?.attemptId) {
+        // Staged repair: publish only if the complete repaired test passed, then promote. The
+        // generic finalize/promote/self-heal hooks below never act on a staged verification run.
+        const originalRunId = runRecord?.rerunOfId;
+        await finalizeStagedRepair(
+          { attemptId: stagedRepairParams.attemptId, runId, summary: { passed, failed, total: parsedCount }, runOk: ok },
+          {
+            db: prisma as any,
+            authorize: authorizeStaged,
+            promote: SELF_HEAL_POLICY.liveProbe.autoPromoteEnabled && originalRunId
+              ? (a) => promoteVerifiedLiveSelectors({ originalRunId, rerunId: runId, projectId: project.id, userId: project.ownerId, onlyAttemptIds: [a.id] })
+              : undefined,
+          }
+        ).catch((err) => console.error(`[worker] staged repair finalize failed for run ${runId}`, err));
+      } else {
       // A self-heal attempt only succeeds if this verification rerun passed (else repair_failed).
       if (runRecord?.trigger === "self-heal" && runRecord.rerunOfId) {
         finalizeSelfHealRerun(runRecord.rerunOfId, runParams?.requestedGrep, { passed, failed, total: parsedCount }, ok).catch((err) => {
@@ -1189,7 +1293,16 @@ export const worker = new Worker(
           console.error(`[worker] tier2 auto-promote failed for run ${runId}`, err);
         });
       }
+      }
     } catch (err: any) {
+      const stagedOnError = (runParams as any)?.stagedRepair as { attemptId?: string } | undefined;
+      if (stagedOnError?.attemptId) {
+        // A crashed or canceled verification is a failed verification: nothing is published.
+        await finalizeStagedRepair(
+          { attemptId: stagedOnError.attemptId, runId, summary: { passed: 0, failed: 0, total: 0 }, runOk: false },
+          { db: prisma as any }
+        ).catch((e) => console.error(`[worker] staged repair finalize failed for run ${runId}`, e));
+      }
       if (abortController.signal.aborted || (await redis.get(cancelKey).catch(() => null)) === "1") {
         await prisma.testRun.update({
           where: { id: runId },
@@ -1201,13 +1314,27 @@ export const worker = new Worker(
         });
         return;
       }
+      const errorMessage = stripAnsi(err?.message ?? String(err));
+      await fs.appendFile(path.join(outDir, 'stderr.txt'), `${errorMessage}\n`).catch(() => {});
+      const hasReport = await fs.stat(path.join(outDir, 'report.json')).then(() => true).catch(() => false);
       await prisma.testRun.update({
         where: { id: runId },
         data: {
           status: TestRunStatus.failed,
           finishedAt: new Date(),
-          error: stripAnsi(err?.message ?? String(err)),
-          summary: JSON.stringify({ framework: "unknown", parsedCount: 0, passed: 0, failed: 0, skipped: 0 }),
+          error: errorMessage,
+          summary: JSON.stringify({
+            framework: "unknown",
+            baseUrl: jobBaseUrlForReporting,
+            parsedCount: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            outcome: 'error',
+            failureKind: 'infrastructure',
+          }),
+          reportPath: hasReport ? path.join(outDir, 'report.json') : null,
+          artifactsJson: runnerArtifactReferences(runId, hasReport),
         },
       });
       throw err;
@@ -1224,6 +1351,12 @@ export const worker = new Worker(
       }
       clearInterval(cancelTimer);
       await redis.del(cancelKey).catch(() => {});
+      if (egress) {
+        const stats = egress.stats();
+        await egress.close().catch(() => {});
+        // Host:port and reason only - never paths or query strings.
+        await fs.writeFile(path.join(outDir, 'egress.json'), JSON.stringify({ policy: 'test_target', allowedConnections: stats.allowed, denied: stats.denied }, null, 2)).catch(() => {});
+      }
     }
   },
   { connection: redis }

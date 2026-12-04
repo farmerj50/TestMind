@@ -1,5 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { classifyIp, isLocalName } from "./outbound-policy.js";
 
 export type SafeFetchPolicy = {
   allowHttp?: boolean;
@@ -17,41 +18,13 @@ const parseBoolean = (value: string | undefined, fallback: boolean) => {
   return fallback;
 };
 
-const isPrivateIpv4Host = (hostname: string) => {
-  if (/^10\./.test(hostname)) return true;
-  if (/^192\.168\./.test(hostname)) return true;
-  if (/^169\.254\./.test(hostname)) return true;
-  const m = hostname.match(/^172\.(\d{1,3})\./);
-  if (m) {
-    const second = Number(m[1]);
-    if (Number.isFinite(second) && second >= 16 && second <= 31) return true;
-  }
-  if (/^127\./.test(hostname)) return true;
-  return false;
-};
-
-const isPrivateIpv6Host = (hostname: string) => {
-  const normalized = hostname.toLowerCase();
-  if (normalized === "::1") return true;
-  if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // fc00::/7
-  if (
-    normalized.startsWith("fe8") ||
-    normalized.startsWith("fe9") ||
-    normalized.startsWith("fea") ||
-    normalized.startsWith("feb")
-  ) {
-    return true; // fe80::/10
-  }
-  const v4mapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (v4mapped?.[1]) return isPrivateIpv4Host(v4mapped[1]);
-  return false;
-};
-
+// Single classifier shared with the test-target policy (lib/outbound-policy.ts). It also covers
+// spellings the old regexes missed: WHATWG prints [::ffff:127.0.0.1] as [::ffff:7f00:1], plus
+// NAT64/6to4-embedded IPv4, CGNAT, multicast and *.localhost names.
 const isLocalHost = (hostname: string) => {
-  if (hostname === "localhost" || hostname === "0.0.0.0") return true;
-  if (isPrivateIpv4Host(hostname)) return true;
-  if (isPrivateIpv6Host(hostname)) return true;
-  return false;
+  if (hostname === "0.0.0.0" || isLocalName(hostname)) return true;
+  const cat = classifyIp(hostname);
+  return cat !== null && cat !== "public";
 };
 
 const resolveHostAddresses = async (

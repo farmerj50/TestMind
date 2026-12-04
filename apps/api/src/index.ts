@@ -68,6 +68,7 @@ import copilotRoutes from './routes/copilot.js';
 import jenkinsRoutes from './routes/jenkins.js';
 import ciRoutes from './routes/ci.js';
 import orgRoutes from './routes/orgs.js';
+import orgPlatformRoutes from './routes/orgPlatform.js';
 import mobileRoutes from './routes/mobile.js';
 import environmentsRoutes from './routes/environments.js';
 import workflowsRoutes from './routes/workflows.js';
@@ -297,6 +298,23 @@ await registerWithLog("securityRoutes", () => app.register(securityRoutes, { pre
 await registerWithLog("testBuilderRoutes", () => app.register(testBuilderRoutes, { prefix: "/" }));
 await registerWithLog("testmindRoutes", () => app.register(testmindRoutes, { prefix: "/tm" }));
 await registerWithLog("copilotRoutes", () => app.register(copilotRoutes, { prefix: "/" }));
+// Service principals / API keys exist only to use /v1: no machine credentials can be issued while the
+// public API is disabled (release gate; same flag).
+if ((process.env.TM_PUBLIC_API_ENABLED ?? "") === "1") {
+  await registerWithLog("orgPlatformRoutes", () => app.register(orgPlatformRoutes, { prefix: "/" }));
+}
+// Public integration API (machine principals). Closed unless explicitly enabled AND a key pepper
+// is configured - never exposed by default.
+if ((process.env.TM_PUBLIC_API_ENABLED ?? "") === "1") {
+  if ((process.env.TM_API_KEY_PEPPER ?? "").trim().length < 16) {
+    app.log.error("[v1] TM_PUBLIC_API_ENABLED=1 but TM_API_KEY_PEPPER (>=16 chars) is missing - public API NOT registered");
+  } else {
+    const { default: publicApiV1 } = await import("./public-api/v1/plugin.js");
+    const { redisRateLimiter } = await import("./public-api/v1/http.js");
+    const { redis: v1Redis } = await import("./runner/redis.js");
+    await registerWithLog("publicApiV1", () => app.register(publicApiV1, { prefix: "/v1", rateLimiter: redisRateLimiter(v1Redis as any) }));
+  }
+}
 await registerWithLog("jenkinsRoutes", () => app.register(jenkinsRoutes, { prefix: "/" }));
 await registerWithLog("ciRoutes", () => app.register(ciRoutes, { prefix: "/" }));
 await registerWithLog("orgRoutes", () => app.register(orgRoutes, { prefix: "/" }));

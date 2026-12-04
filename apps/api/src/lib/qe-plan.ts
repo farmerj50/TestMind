@@ -13,8 +13,9 @@
 //     before it is executed.
 //   - The plan is persisted; generation, execution and repair reference scenario objectives.
 import { createHash } from "node:crypto";
-import type { ApplicationModelPage, ApplicationModelStore } from "./application-model.js";
+import { verifiedDeclaredRoutes, type ApplicationModelPage, type ApplicationModelStore } from "./application-model.js";
 import { pathMatches } from "./app-knowledge.js";
+import { classifyRedirectedRoute, isSpaFallbackPage, type UnverifiedRoute } from "./route-evidence.js";
 
 export type ScenarioCategory = "positive" | "negative" | "boundary" | "integration" | "security" | "workflow";
 export type ScenarioStatus = "ready" | "blocked_auth" | "blocked_unverifiable";
@@ -47,6 +48,13 @@ export type PlanScenario = {
   target?: string;
   /** generated_now: an existing generator case will run it; to_generate: B4 must write it; not_executable: blocked. */
   execution: { mode: "generated_now" | "to_generate" | "not_executable"; testTitle?: string };
+  /**
+   * "weak": the test can pass without discriminating the behavior it names (e.g. an access check
+   * where no access challenge was observed - an unknown route lands on the same page). Its result
+   * is kept and reported as an observation, never counted as verified functional coverage.
+   */
+  assurance?: "weak";
+  assuranceReason?: string;
 };
 
 export type QePlan = {
@@ -65,6 +73,13 @@ export type QePlan = {
     tiers: Record<"P1" | "P2" | "P3", number>;
     /** Executable-now scenarios that require explicit approval before they run. */
     needsApproval: number;
+    /**
+     * Routes seen during discovery with no evidence they exist (redirect / SPA fallback). Reported
+     * here instead of becoming blocked scenarios, so they cannot inflate blocked coverage.
+     */
+    unverifiedRoutes?: UnverifiedRoute[];
+    /** Declared routes ignored because their repository is not verified as bound to this project. */
+    ignoredDeclaredRoutes?: number;
   };
 };
 
@@ -168,6 +183,9 @@ export function buildQePlan(input: PlanInputs): QePlan {
   for (const wf of Object.values(store.workflows ?? {})) for (const r of wf.routeHints) workflowRiskTags.set(r, [...(workflowRiskTags.get(r) ?? []), ...wf.riskTags]);
   const coverageRoutes = new Set(input.coverageRoutes);
   const scenarios: PlanScenario[] = [];
+  const evidenceCtx = { projectId: input.projectId, existingTestTitles: input.existingTests.map((t) => t.title), coverageRoutes: input.coverageRoutes };
+  const declared = verifiedDeclaredRoutes(store, input.projectId);
+  const unverifiedRoutes: UnverifiedRoute[] = [];
   const seen = new Set<string>();
 
   const add = (s: Omit<PlanScenario, "id" | "priority" | "risk"> & { risk?: PlanScenario["risk"]; acts?: boolean; active?: boolean; serverErrors?: boolean }) => {
@@ -200,8 +218,15 @@ export function buildQePlan(input: PlanInputs): QePlan {
     const route = p.routeHint;
     const access = p.access?.state;
 
-    // 2) Access control: what WAS observed for signed-out visitors is itself a security regression check.
+    // 2) Access control: what WAS observed for signed-out visitors is itself a security regression
+    //    check - but only for a route that is evidently access-controlled. A redirect alone is not
+    //    evidence (unknown routes and SPA fallbacks redirect too); see route-evidence.ts.
     if (access === "redirected" || access === "auth_required") {
+      const verdict = classifyRedirectedRoute(p, store, evidenceCtx);
+      if (verdict.kind === "unverified") {
+        unverifiedRoutes.push({ route, observed: p.access!.evidence, reason: verdict.reason });
+        continue;
+      }
       const final = p.access!.finalRoute ?? "a sign-in page";
       add({
         kind: "access_denied", title: `Anonymous access to ${route} is denied (lands on ${final})`, category: "security", route,
@@ -209,6 +234,10 @@ export function buildQePlan(input: PlanInputs): QePlan {
         evidence: [{ source: "crawl", detail: p.access!.evidence, observedAt: p.access!.observedAt }], criteria: [],
         coverage: findExisting(input.existingTests, route, ["anonymous"]).length ? "existing" : "missing", existingTests: findExisting(input.existingTests, route, ["anonymous"]),
         status: "ready", execution: { mode: "to_generate" },
+        ...(verdict.kind === "auth_barrier" ? {} : {
+          assurance: "weak" as const,
+          assuranceReason: `No access challenge was observed (${p.access!.evidence}): unknown paths can land on ${final} the same way, so a pass shows only that ${route}'s content was not served - not that access control exists`,
+        }),
       });
       if (!store.authenticatedPages?.[route] || store.authenticatedPages[route].access?.state !== "public") {
         add({
@@ -216,16 +245,23 @@ export function buildQePlan(input: PlanInputs): QePlan {
           objective: `Unknown until observed with approved test credentials - functionality behind ${route} is not assumed`,
           evidence: [
             ...(coverageRoutes.has(route) ? [{ source: "test_run" as const, detail: "existing tests target this route" }] : []),
-            ...(store.declared?.uiRoutes.some((r) => r.path === route) ? [{ source: "repository" as const, detail: "route declared in source" }] : []),
+            ...(declared?.uiRoutes.some((r) => r.path === route) ? [{ source: "repository" as const, detail: `route declared in verified repository ${declared.identityKey}` }] : []),
           ],
           criteria: [], coverage: coverageRoutes.has(route) ? "existing" : "missing", existingTests: [],
-          status: "blocked_auth", blockedReason: `Requires authentication (${p.access!.evidence}); provide approved test credentials to observe and plan this area`,
+          status: "blocked_auth",
+          blockedReason: verdict.kind === "auth_barrier"
+            ? `Requires authentication (${verdict.evidence.join("; ")}); provide approved test credentials to observe and plan this area`
+            : `Not observable while signed out - no access challenge was seen, and a redirect alone shows neither that this route exists nor that it requires authentication (${verdict.evidence.join("; ")}); approved test credentials are needed to observe it before anything is planned`,
           execution: { mode: "not_executable" },
         });
       }
       continue;
     }
     if (access === "unreachable") continue;
+    if (isSpaFallbackPage(p, store, evidenceCtx)) {
+      unverifiedRoutes.push({ route, observed: p.access?.evidence ?? "HTTP 200", reason: "served the same content as / with no forms and no evidence the route exists - SPA fallback for an unknown route" });
+      continue;
+    }
 
     // 3) Forms on observable pages: negative / boundary / security scenarios from OBSERVED constraints only.
     const fields = p.forms.flatMap((f) => f.fields);
@@ -341,6 +377,15 @@ export function buildQePlan(input: PlanInputs): QePlan {
 
   // 7) Previously failing tests: re-verify first (existing coverage, highest urgency).
   for (const f of input.failing) {
+    // A failing test that THIS plan already executes - the same generator test, or a QE test whose
+    // [qe:<id>] is a scenario of this plan - is ONE test. Its failure becomes evidence on that
+    // scenario; a second scenario for the same execution would count one result twice.
+    const qeId = /\[qe:([0-9a-f]+)\]/.exec(f.title)?.[1];
+    const same = scenarios.find((s) => (qeId !== undefined && s.id === qeId) || ("testTitle" in s.execution && s.execution.testTitle === f.title));
+    if (same) {
+      same.evidence.push({ source: "test_run", detail: `previously failing: ${(f.lastFailureMessage ?? "failed").slice(0, 220)}`, observedAt: f.lastRunAt });
+      continue;
+    }
     add({
       kind: "reverify", title: `Re-verify failing test: ${f.title}`, category: categoryOfGeneratorCase(f.title), route: f.route,
       objective: `Determine whether "${f.title}" fails because of a product defect or a test defect - the test's original assertion must not be weakened`,
@@ -350,7 +395,9 @@ export function buildQePlan(input: PlanInputs): QePlan {
     });
   }
 
-  for (const route of store.declared?.uiRoutes ?? []) {
+  // Only routes from a repository verified as THIS project's source; unverified declared routes
+  // (legacy or another project's repository) are counted in the summary, never planned.
+  for (const route of declared?.uiRoutes ?? []) {
     if (pages[route.path] && pages[route.path].consecutiveMisses === 0) continue;
     add({ kind: "auth_access", title: `Verify declared route ${route.path}`, category: "positive", route: route.path, objective: `Observe and verify the behavior declared for ${route.path}`, evidence: [{ source: "repository", detail: `${route.file}: ${route.path}` }], criteria: [], coverage: "missing", existingTests: [], status: "blocked_unverifiable", blockedReason: "Declared in source but not observed within the discovery scope or resource limit", execution: { mode: "not_executable" } });
   }
@@ -375,6 +422,8 @@ export function buildQePlan(input: PlanInputs): QePlan {
       risk: count(["safe", "sensitive", "destructive"], (s) => s.risk.level),
       tiers: count(["P1", "P2", "P3"], (s) => s.priority.tier),
       needsApproval: scenarios.filter((s) => s.execution.mode === "generated_now" && s.status === "ready" && s.risk.level !== "safe").length,
+      unverifiedRoutes: unverifiedRoutes.slice(0, 200),
+      ignoredDeclaredRoutes: !declared && store.declared ? store.declared.uiRoutes.length : 0,
     },
   };
 }

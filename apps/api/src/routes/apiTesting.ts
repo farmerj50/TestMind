@@ -318,7 +318,7 @@ export async function apiTestingRoutes(app: FastifyInstance) {
       data: { projectId, collectionId, status: "queued" },
     });
 
-    await enqueueApiTestRun({ runId: run.id, collectionId, projectId, testCaseIds });
+    await enqueueApiTestRun({ runId: run.id, collectionId, projectId, testCaseIds }, { kind: "root", actor: { type: "user", id: userId }, origin: "manual" });
 
     return reply.code(202).send({ runId: run.id });
   });

@@ -250,7 +250,27 @@ export type DeclaredRoutes = {
   apiRoutes: Array<{ method: string; path: string; file: string }>;
   testFiles: string[];
   truncated: boolean;
+  /** Verified source identity (e.g. "github:owner/repo"). Absent on legacy, unverified records. */
+  identityKey?: string;
+  /** Project this inspection was verified against; a record for any other project is ignored. */
+  projectId?: string;
+  verification?: { status: "verified"; basis: "github_integration" | "project_repo_url"; checkedAt: string };
+  /** Content fingerprint (routes + test files) - an identical re-inspection is a no-op. */
+  fingerprint?: string;
+  /** Bounded summaries of earlier verified inspections replaced by a newer one. */
+  history?: Array<{ identityKey: string; inspectedAt: string; uiRouteCount: number; apiRouteCount: number }>;
 };
+
+/**
+ * Declared routes are usable as evidence ONLY when they came from a repository verified as
+ * bound to this very project. Legacy records (no provenance) and records verified for another
+ * project are treated as absent - they can never seed crawls or create scenarios.
+ */
+export function verifiedDeclaredRoutes(store: Pick<ApplicationModelStore, "declared">, projectId: string): DeclaredRoutes | null {
+  const d = store.declared;
+  if (!d || d.verification?.status !== "verified" || d.projectId !== projectId || !d.identityKey) return null;
+  return d;
+}
 
 const EMPTY_STORE: ApplicationModelStore = {
   version: 2,

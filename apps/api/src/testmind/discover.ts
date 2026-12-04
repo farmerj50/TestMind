@@ -94,6 +94,8 @@ export type RouteDiscoveryAdvisor = (input: {
 type DiscoveryOptions = {
   signal?: AbortSignal;
   validateRequest?: (url: string) => Promise<void>;
+  /** Egress proxy (lib/egress-proxy.ts) every browser connection is forced through, incl. redirect hops. */
+  proxyServer?: string;
   maxPages?: number;
   cookieString?: string;
   loginPath?: string;
@@ -1112,6 +1114,7 @@ export async function discoverSiteWithAuth(
 ): Promise<AuthDiscoveryResult> {
   const browser = await chromium.launch({
     args: ['--disable-blink-features=AutomationControlled', '--no-sandbox'],
+    ...(options.proxyServer ? { proxy: { server: options.proxyServer } } : {}),
   });
   const abort = () => { void browser.close(); };
   options.signal?.addEventListener('abort', abort, { once: true });
@@ -1162,6 +1165,7 @@ export async function discoverSite(
 ) {
   const browser = await chromium.launch({
     args: ['--disable-blink-features=AutomationControlled', '--no-sandbox'],
+    ...(options.proxyServer ? { proxy: { server: options.proxyServer } } : {}),
   });
   const abort = () => { void browser.close(); };
   options.signal?.addEventListener('abort', abort, { once: true });

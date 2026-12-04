@@ -27,14 +27,32 @@ export async function removeStaleTraceWrappers(dir: string, now = Date.now(), ma
   return removed;
 }
 
-export async function createRestrictedTraceConfig(config: string, outputDir: string, requestedMode?: string) {
+/**
+ * @param egress.proxyServer When set (test-target runs), every browser and APIRequestContext is
+ *   forced through the run's egress proxy (lib/egress-proxy.ts). Anything in the user's config that
+ *   could route around it is removed: a remote browser (connectOptions), launchOptions.proxy, and
+ *   Chromium proxy / host-resolver switches.
+ */
+export async function createRestrictedTraceConfig(config: string, outputDir: string, requestedMode?: string, egress: { proxyServer?: string } = {}) {
   await removeStaleTraceWrappers(path.dirname(config));
   const wrapper = path.join(path.dirname(config), `.tm-trace-${randomUUID()}.config.mjs`);
   const text = `import original from ${JSON.stringify(pathToFileURL(config).href)};
 const base = original?.default ?? original;
 const forced = ${JSON.stringify(requestedMode ?? null)};
+const egressProxy = ${JSON.stringify(egress.proxyServer ?? null)};
 const trace = current => ({ ...(typeof current === 'object' ? current : {}), mode: forced ?? (typeof current === 'object' ? current.mode : current) ?? 'off', screenshots: false, sources: false, attachments: false });
-export default { ...base, outputDir: ${JSON.stringify(outputDir)}, use: { ...base.use, trace: trace(base.use?.trace) }, ...(base.projects ? { projects: base.projects.map((project, index) => ({ ...project, outputDir: ${JSON.stringify(outputDir)} + '/project-' + index, use: { ...project.use, trace: trace(project.use?.trace ?? base.use?.trace) } })) } : {}) };
+const lock = use => {
+  if (!egressProxy) return use;
+  const { connectOptions, ...rest } = use ?? {};
+  const out = { ...rest, proxy: { server: egressProxy } };
+  // Only rewrite launchOptions where they are defined, so a project still inherits the config's.
+  if (rest.launchOptions) {
+    const { proxy: _ignored, ...launchRest } = rest.launchOptions;
+    out.launchOptions = { ...launchRest, args: (rest.launchOptions.args ?? []).filter(a => !/^--(proxy|no-proxy|proxy-bypass|proxy-pac|host-resolver|host-rules)/i.test(String(a))) };
+  }
+  return out;
+};
+export default { ...base, outputDir: ${JSON.stringify(outputDir)}, use: lock({ ...base.use, trace: trace(base.use?.trace) }), ...(base.projects ? { projects: base.projects.map((project, index) => ({ ...project, outputDir: ${JSON.stringify(outputDir)} + '/project-' + index, use: lock({ ...project.use, trace: trace(project.use?.trace ?? base.use?.trace) }) })) } : {}) };
 `;
   await fs.writeFile(wrapper, text, { flag: 'wx', mode: 0o600 });
   return { path: wrapper, remove: () => fs.unlink(wrapper).catch(() => {}) };

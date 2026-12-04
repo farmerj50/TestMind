@@ -46,7 +46,7 @@ type HealingAttempt = {
   id: string;
   testResultId?: string | null;
   testCaseId?: string | null;
-  status: "queued" | "running" | "succeeded" | "failed" | "skipped";
+  status: "queued" | "running" | "succeeded" | "failed" | "skipped" | "needs_review";
   attempt?: number;
   summary?: string | null;
   error?: string | null;
@@ -220,6 +220,13 @@ export default function AiCommandPanel({
         phase: "attempt_failed",
         label: latestAttemptNumber ? `Repair attempt failed (${latestAttemptNumber})` : "Repair attempt failed",
         detail: latestAttempt.error || "The last patch did not produce a passing rerun.",
+      } as const;
+    }
+    if (latestAttempt?.status === "needs_review") {
+      return {
+        phase: "blocked",
+        label: "Repair held for review",
+        detail: latestAttempt.summary || "A repair was proposed but needs approval before it is verified; nothing was published.",
       } as const;
     }
     if (action?.allowed === false) {

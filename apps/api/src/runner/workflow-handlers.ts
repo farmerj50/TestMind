@@ -91,7 +91,7 @@ export async function executeWorkflowHandler(context: any): Promise<any> {
       if (!task.state.checkpoint) await checkpoint({ childId, requiredCaseIds });
       await prisma.apiTestRun.upsert({ where: { id: childId }, create: { id: childId, projectId, collectionId: collection.id }, update: {} });
       const child = await prisma.apiTestRun.findUniqueOrThrow({ where: { id: childId }, include: { results: true } });
-      if (child.status === 'queued') await enqueueApiTestRun({ runId: childId, collectionId: collection.id, projectId, workflowRunId: run.id, testCaseIds: requiredCaseIds });
+      if (child.status === 'queued') await enqueueApiTestRun({ runId: childId, collectionId: collection.id, projectId, workflowRunId: run.id, testCaseIds: requiredCaseIds }, { kind: "child", rootType: "operator_job", rootId: run.operatorJobId });
       if (['queued', 'running'].includes(child.status)) return { pending: true };
       return testResult(childId, normalizeEvidence(apiRunEvidenceStatus(child.status), child.results, requiredCaseIds), 'api');
     }
@@ -119,7 +119,7 @@ export async function executeWorkflowHandler(context: any): Promise<any> {
         update: {},
       });
       const child = await prisma.evaluationRun.findUniqueOrThrow({ where: { id: childId } });
-      if (child.status === 'queued') await enqueueEvaluationRun({ runId: childId, projectId });
+      if (child.status === 'queued') await enqueueEvaluationRun({ runId: childId, projectId }, { kind: "child", rootType: "operator_job", rootId: run.operatorJobId });
       if (['queued', 'running'].includes(child.status)) return { pending: true };
       return testResult(childId, normalizeEvalEvidence(child), 'eval');
     }
@@ -173,7 +173,7 @@ export async function executeWorkflowHandler(context: any): Promise<any> {
       await prisma.testRun.upsert({ where: { id: childId }, create: { id: childId, projectId, status: 'queued', trigger: 'workflow', environmentId: environment?.id, paramsJson: { mode: 'ai', baseUrl, file, disableAutoSelfHeal: true, workflowRunId: run.id } }, update: {} });
       await prisma.operatorTask.update({ where: { id: task.id }, data: { testRunId: childId } });
       const child = await prisma.testRun.findUniqueOrThrow({ where: { id: childId }, include: { results: true } });
-      if (child.status === 'queued') await enqueueRun(childId, { projectId, file, baseUrl, mode: 'ai', grep, workflowRunId: run.id, timeoutMs: remaining(), trace: 'on' });
+      if (child.status === 'queued') await enqueueRun(childId, { projectId, file, baseUrl, mode: 'ai', grep, workflowRunId: run.id, timeoutMs: remaining(), trace: 'on' }, { kind: "child", rootType: "operator_job", rootId: run.operatorJobId });
       if (['queued', 'running'].includes(child.status)) return { pending: true };
       return testResult(childId, normalizeEvidence(child.status, child.results, requiredCaseIds), 'ui');
     }
@@ -189,7 +189,7 @@ export async function executeWorkflowHandler(context: any): Promise<any> {
         contextJson: { ...snapshot.configJson, graph: undefined, baseUrl, maxPages: node.config.maxPages, autonomous, autonomyLevel: graph.autonomy, suiteId: snapshot.suiteId,
           workflowParentId: run.id, generatedScope: childId, enableGitHubWriteback: false } }, update: {} });
       const child = await prisma.operatorJob.findUniqueOrThrow({ where: { id: childId }, include: { tasks: { orderBy: { createdAt: 'desc' } } } });
-      if (child.status === 'queued') await enqueueOperatorJob(childId, { durable: true });
+      if (child.status === 'queued') await enqueueOperatorJob(childId, { kind: "child", rootType: "operator_job", rootId: run.operatorJobId }, { durable: true });
       if (['queued', 'running', 'blocked'].includes(child.status)) return { pending: true };
       const tested = child.tasks.find(task => task.testRunId);
       if (!tested?.testRunId) return completed({ result: { outcome: child.status === 'succeeded' ? 'unknown' : 'failed', operatorJobId: childId, explanation: 'This action produced no test verification evidence' } }, { outcome: 'unknown' });

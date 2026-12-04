@@ -91,9 +91,13 @@ test("existing vs missing coverage, failing areas first, destructive tests flagg
   assert.equal(byTitle("Page loads: /").coverage, "existing");
   assert.equal(byTitle("Page loads: /forgot-password").coverage, "missing");
   assert.equal(byTitle("An invalid email on /register is rejected").coverage, "missing");
-  const failing = byTitle("Re-verify failing test: Form submits – /register");
+  // The failing test is executed by the plan's own "Form submits – /register" scenario: one test,
+  // one scenario, carrying the failure as evidence and the previously-failing priority.
+  assert.equal(plan.scenarios.find((s) => s.title === "Re-verify failing test: Form submits – /register"), undefined, "no second scenario for the same execution");
+  const failing = byTitle("Form submits – /register");
   assert.equal(failing.priority.breakdown.previouslyFailing, 30);
   assert.equal(failing.priority.tier, "P1");
+  assert.ok(failing.evidence.some((e) => e.source === "test_run" && /previously failing: element\(s\) not found/.test(e.detail)));
   const submit = byTitle("Form submits – /register");
   assert.equal(submit.risk.level, "sensitive");
   assert.equal(plan.summary.needsApproval >= 1, true);
@@ -130,4 +134,22 @@ test("legal links and unrelated toggles don't make a safe action look destructiv
   const login = classifyRisk({ route: "/login", acts: true, labels: ["Sign In", "Create Account", "Forgot password?", "Data Deletion"], category: "positive" });
   assert.equal(login.level, "safe", "signing in has no side effects to gate");
   assert.equal(classifyRisk({ route: "/account/delete", acts: true, labels: ["Privacy Policy"], category: "positive" }).level, "destructive", "a destructive route is still caught");
+});
+
+test("a failing test is one scenario: merged into the plan's own scenario ([qe:id] or same test), re-verified separately only when the plan does not execute it", () => {
+  const base = buildQePlan(inputs({ failing: [] }));
+  const qeScenario = base.scenarios.find((s) => s.status === "ready" && s.execution.mode === "to_generate")!;
+  const plan = buildQePlan(inputs({
+    failing: [
+      { route: qeScenario.route, title: `${qeScenario.title} [qe:${qeScenario.id}]`, lastFailureMessage: "expected visible", lastRunAt: T0 },
+      { route: "/register", title: "Form submits – /register", lastFailureMessage: "element(s) not found", lastRunAt: T0 },
+      { route: "/profile", title: "Navigate /profile → /emergency", lastFailureMessage: "timeout", lastRunAt: T0 },
+    ],
+  }));
+  assert.equal(plan.scenarios.length, base.scenarios.length + 1, "only the test this plan does not execute adds a scenario");
+  assert.ok(plan.scenarios.find((s) => s.id === qeScenario.id)!.evidence.some((e) => /previously failing: expected visible/.test(e.detail)));
+  const reverify = plan.scenarios.filter((s) => s.kind === "reverify");
+  assert.deepEqual(reverify.map((s) => s.title), ["Re-verify failing test: Navigate /profile → /emergency"]);
+  assert.equal(new Set(plan.scenarios.map((s) => ("testTitle" in s.execution ? s.execution.testTitle : null)).filter(Boolean)).size,
+    plan.scenarios.filter((s) => "testTitle" in s.execution && s.execution.testTitle).length, "no two scenarios execute the same test");
 });

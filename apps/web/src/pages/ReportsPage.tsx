@@ -213,6 +213,8 @@ export default function ReportsPage() {
   const [telemetryEvents, setTelemetryEvents] = useState<TelemetryEvent[]>([]);
   const [qualityMetrics, setQualityMetrics] = useState<QualityMetrics | null>(null);
   const [weakLocators, setWeakLocators] = useState<WeakLocator[]>([]);
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [qualityError, setQualityError] = useState<string | null>(null);
   const [promotingLocators, setPromotingLocators] = useState(false);
   const [promotingNav, setPromotingNav] = useState(false);
 
@@ -239,8 +241,10 @@ export default function ReportsPage() {
       }
 
       setRuns(all.slice(0, runLimit));
-    } catch {
-      setRuns([]);
+      setRunsError(null);
+    } catch (e: any) {
+      // Keep the last loaded list; an outage must not look like "no runs".
+      setRunsError(`Could not load runs: ${e?.message ?? String(e)}`);
     }
   }, [apiFetch, projectId, runLimit]);
 
@@ -266,9 +270,11 @@ export default function ReportsPage() {
       ]);
       setQualityMetrics(metrics ?? null);
       setWeakLocators(weak?.weakLocators ?? []);
-    } catch {
+      setQualityError(null);
+    } catch (e: any) {
       setQualityMetrics(null);
       setWeakLocators([]);
+      setQualityError(`Could not load quality metrics: ${e?.message ?? String(e)}`);
     }
   }, [apiFetch, projectId]);
 
@@ -504,6 +510,11 @@ export default function ReportsPage() {
 
   return (
     <div className="p-6 space-y-6">
+      {(runsError || qualityError) && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          {[runsError, qualityError].filter(Boolean).join(" · ")} - figures below may be incomplete or out of date.
+        </div>
+      )}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <p className="text-xs uppercase tracking-wide text-slate-500">Reports</p>

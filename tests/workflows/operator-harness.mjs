@@ -139,6 +139,10 @@ export function createOperatorHarness({ enabled = true, type = 'qa', context = {
     // Autonomous QE (B1) dependencies. These fixtures exercise resumable legacy worker
     // phases; the routing integration suites separately cover conversion into B1-B7.
     '../lib/safe-fetch.js': { validateUrl: async () => { throw new Error('Unexpected QE URL validation'); } },
+    // Central test-target policy + egress proxy: covered by apps/api outbound-policy/egress-proxy
+    // tests and the real-worker E2E; permissive here so these fixtures keep testing worker phases.
+    '../lib/outbound-policy.js': { checkTestTarget: async url => ({ url: new URL(url), exception: null }), checkRequestUrl: async () => {} },
+    '../lib/egress-proxy.js': { startEgressProxy: async () => ({ url: 'http://127.0.0.1:9', close: async () => {}, stats: () => ({ allowed: 0, denied: [] }) }) },
     // This harness exercises the resumable legacy worker phases. Routing into B1-B7 is
     // covered by the autonomous routing/API integration suites, so keep these fixtures on
     // their original path while still satisfying the worker's explicit dependency graph.
@@ -177,6 +181,15 @@ export function createOperatorHarness({ enabled = true, type = 'qa', context = {
   };
   dependencies['../lib/storageRoots.js'].REPORT_ROOT = path.join(root, 'virtual-reports');
   dependencies['./queue.js'].operatorQueue = { getJob: async () => null, add: async () => {} };
+  // Pure helpers added by the QE repair / authorization phases: the real modules, not stubs.
+  const gitUrl = loadTs('apps/api/src/lib/git-url.ts');
+  dependencies['./operator-qa-policy.js'] = loadTs('apps/api/src/runner/operator-qa-policy.ts', { '../lib/baseUrl.js': loadTs('apps/api/src/lib/baseUrl.ts', { './git-url.js': gitUrl }) });
+  dependencies['../lib/security-job-approval.js'] = loadTs('apps/api/src/lib/security-job-approval.ts');
+  // Discovery seeding (QE only): legacy fixtures never seed a crawl.
+  dependencies['../lib/route-evidence.js'] = { independentRouteClaims: () => { throw new Error('Unexpected QE seed selection on a legacy autonomous job'); } };
+  // Repository identity is only consulted by QE repository inputs, never by these legacy fixtures.
+  dependencies['../lib/repository-identity.js'] = Object.fromEntries(['githubIdentity', 'identityOfLocalCheckout', 'verifyRepositoryForProject']
+    .map(name => [name, () => { throw new Error(`Unexpected repository identity call ${name} on a legacy autonomous job`); }]));
   const job = {
     data: { operatorJobId: 'job-1' },
     async updateData(data) { this.data = plain(data); },

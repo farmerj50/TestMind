@@ -50,9 +50,10 @@ test('repair mirroring writes only registered project suites and rejects symlink
     '../../lib/storageRoots.js': { GENERATED_ROOT: generated, CURATED_ROOT: curated }, './repair-policy.js': intent,
     '../../lib/workflow-execution-policy.js': { authorizeWorkflowRepair: async () => {} },
   });
-  await service.recordRuleRepairSuccess({ attemptId: 'attempt', context: { job: { runId: 'run' }, scope: { projectId: 'owned-project' }, repoAbsolutePath, repoRelativePath: 'home.spec.ts', specContent: before }, patchedSpec: before.replace('#old', '#new'), summary: 'Locator repair', note: 'audit' });
+  const mirrors = await service.curatedMirrorPaths('owned-project', repoAbsolutePath);
   assert.equal(queries[0].where.projectId, 'owned-project');
-  assert.deepEqual(writes, [repoAbsolutePath, path.join(curated, 'owned', 'home.spec.ts')]);
+  assert.deepEqual(Array.from(mirrors), [path.join(curated, 'owned', 'home.spec.ts')]);
+  assert.deepEqual(writes, []);
 });
 
 test('repair persistence rechecks authorization before any filesystem mutation', async () => {
@@ -61,6 +62,7 @@ test('repair persistence rechecks authorization before any filesystem mutation',
     'fs/promises': { mkdir: async () => writes++, writeFile: async () => writes++ }, diff: require('diff'), '../../prisma.js': {}, '../../lib/storageRoots.js': {},
     './repair-policy.js': intent, '../../lib/workflow-execution-policy.js': { authorizeWorkflowRepair: async () => { throw new Error('Approval revoked'); } },
   });
-  await assert.rejects(service.recordRuleRepairSuccess({ context: { job: { runId: 'run' }, scope: { projectId: 'project' }, specContent: before }, patchedSpec: before }), /Approval revoked/);
+  await assert.rejects(service.recordRuleRepairSuccess({ context: { job: { runId: 'run' }, scope: { projectId: 'project' }, specContent: before }, patchedSpec: before }), /successful staged verification/);
+  await assert.rejects(service.recordLlmRepairSuccess({}), /successful staged verification/);
   assert.equal(writes, 0);
 });

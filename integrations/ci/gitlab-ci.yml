@@ -1,0 +1,28 @@
+# TestMind quality gate - GitLab CI reference job. Include or copy into YOUR .gitlab-ci.yml.
+# Masked + protected CI/CD variables: TESTMIND_API_KEY. Variables: TESTMIND_API_URL,
+# TESTMIND_PROJECT_ID, TESTMIND_SUITE_ID, TESTMIND_CLI_PACKAGE (registry name or tarball URL).
+testmind-quality-gate:
+  stage: test
+  image: node:20
+  timeout: 45m
+  interruptible: true          # a newer pipeline cancels this job -> the CLI cancels the execution
+  variables:
+    TESTMIND_GATE: "passRate>=95,failed<=0,total>=1"
+  script:
+    - npm install -g "${TESTMIND_CLI_PACKAGE:-@testmind/sdk@0.1.0}"
+    # CI_PIPELINE_ID / CI_JOB_ID make a retried job reuse the same execution.
+    - >
+      testmind run
+      --project "$TESTMIND_PROJECT_ID"
+      --suite "$TESTMIND_SUITE_ID"
+      --gate "$TESTMIND_GATE"
+      --timeout 40m
+      --junit reports/testmind-junit.xml
+      --json reports/testmind-results.json
+      --artifacts-dir reports/evidence
+  artifacts:
+    when: always
+    paths:
+      - reports/
+    reports:
+      junit: reports/testmind-junit.xml

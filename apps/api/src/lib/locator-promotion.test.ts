@@ -115,13 +115,14 @@ function entry(overrides?: Partial<Record<string, unknown>>) {
     selector: "[name=\"forgot-email-input\"]",
     fallbacks: [],
     matchCount: 1,
+    semanticVerified: true,
     ...overrides,
   };
 }
 
 test("selectPromotableEntries promotes an entry whose test case passed on the rerun", () => {
   const attempts = [{ id: "attempt_1", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry()] } }];
-  const result = selectPromotableEntries(attempts, new Set(["case_1"]));
+  const result = selectPromotableEntries(attempts, new Set(["case_1"]), "project_1");
   assert.equal(result.length, 1);
   assert.equal(result[0].healingAttemptId, "attempt_1");
   assert.equal(result[0].entry.name, "forgot-email-input");
@@ -132,7 +133,7 @@ test("selectPromotableEntries excludes an attempt whose test case did NOT pass o
   // must not promote fixes for a test it didn't itself re-verify, even if that test's
   // healing attempt succeeded on the original run.
   const attempts = [{ id: "attempt_1", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry()] } }];
-  const result = selectPromotableEntries(attempts, new Set(["case_2"]));
+  const result = selectPromotableEntries(attempts, new Set(["case_2"]), "project_1");
   assert.equal(result.length, 0);
 });
 
@@ -142,7 +143,7 @@ test("selectPromotableEntries excludes non-unique (matchCount !== 1) entries eve
   const attempts = [
     { id: "attempt_1", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry({ matchCount: 2 })] } },
   ];
-  const result = selectPromotableEntries(attempts, new Set(["case_1"]));
+  const result = selectPromotableEntries(attempts, new Set(["case_1"]), "project_1");
   assert.equal(result.length, 0);
 });
 
@@ -150,7 +151,7 @@ test("selectPromotableEntries excludes matchCount: null entries", () => {
   const attempts = [
     { id: "attempt_1", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry({ matchCount: null })] } },
   ];
-  const result = selectPromotableEntries(attempts, new Set(["case_1"]));
+  const result = selectPromotableEntries(attempts, new Set(["case_1"]), "project_1");
   assert.equal(result.length, 0);
 });
 
@@ -160,8 +161,18 @@ test("selectPromotableEntries handles attempts with no pendingLocatorPromotion (
     { id: "attempt_2", testCaseId: "case_2", fixDetails: null },
     { id: "attempt_3", testCaseId: "case_3", fixDetails: undefined },
   ];
-  const result = selectPromotableEntries(attempts, new Set(["case_1", "case_2", "case_3"]));
+  const result = selectPromotableEntries(attempts, new Set(["case_1", "case_2", "case_3"]), "project_1");
   assert.equal(result.length, 0);
+});
+
+test("selectPromotableEntries never promotes on uniqueness alone, or into another project", () => {
+  const attempts = [
+    { id: "a1", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry({ name: "unique-only", semanticVerified: undefined })] } },
+    { id: "a2", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry({ name: "foreign", projectId: "project_2" })] } },
+    { id: "a3", testCaseId: "case_1", fixDetails: { pendingLocatorPromotion: [entry({ name: "ok" })] } },
+  ];
+  assert.deepEqual(selectPromotableEntries(attempts, new Set(["case_1"]), "project_1").map((r) => r.entry.name), ["ok"]);
+  assert.deepEqual(selectPromotableEntries(attempts, new Set(["case_1"]), "project_2").map((r) => r.entry.name), ["foreign"]);
 });
 
 test("selectPromotableEntries handles multiple attempts and multiple entries per attempt independently", () => {
@@ -183,7 +194,7 @@ test("selectPromotableEntries handles multiple attempts and multiple entries per
     },
   ];
   // only case_1's rerun result is known to have passed; case_2 wasn't re-verified
-  const result = selectPromotableEntries(attempts, new Set(["case_1"]));
+  const result = selectPromotableEntries(attempts, new Set(["case_1"]), "project_1");
   assert.equal(result.length, 1);
   assert.equal(result[0].entry.name, "email-field");
 });

@@ -1,0 +1,35 @@
+// TestMind quality gate - Jenkins declarative pipeline reference.
+// Credentials: a "Secret text" credential with id `testmind-api-key`.
+// Parameters/env: TESTMIND_API_URL, TESTMIND_PROJECT_ID, TESTMIND_SUITE_ID, TESTMIND_CLI_PACKAGE.
+pipeline {
+  agent { docker { image 'node:20' } }
+  options { timeout(time: 45, unit: 'MINUTES') }   // abort -> SIGTERM -> the CLI cancels the execution
+  environment {
+    TESTMIND_API_KEY = credentials('testmind-api-key')   // masked in logs by Jenkins
+    TESTMIND_GATE = 'passRate>=95,failed<=0,total>=1'
+  }
+  stages {
+    stage('TestMind') {
+      steps {
+        sh 'npm install -g "${TESTMIND_CLI_PACKAGE:-@testmind/sdk@0.1.0}"'
+        // BUILD_TAG makes a replay of the same build reuse the same execution.
+        sh '''
+          testmind run \
+            --project "$TESTMIND_PROJECT_ID" \
+            --suite "$TESTMIND_SUITE_ID" \
+            --gate "$TESTMIND_GATE" \
+            --timeout 40m \
+            --junit reports/testmind-junit.xml \
+            --json reports/testmind-results.json \
+            --artifacts-dir reports/evidence
+        '''
+      }
+    }
+  }
+  post {
+    always {
+      junit allowEmptyResults: true, testResults: 'reports/testmind-junit.xml'
+      archiveArtifacts allowEmptyArchive: true, artifacts: 'reports/**'
+    }
+  }
+}

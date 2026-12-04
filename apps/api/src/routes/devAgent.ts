@@ -179,7 +179,7 @@ export async function devAgentRoutes(app: FastifyInstance) {
     const updated = await prisma.devAgentRun.update({ where: { id: run.id }, data: { status: "running" } });
     // The state machine's own paused-check re-delays itself every PAUSE_RECHECK_MS; nudging
     // it here just lets resume take effect sooner rather than waiting out that interval.
-    if (run.operatorJobId) await enqueueOperatorJob(run.operatorJobId, { durable: true }).catch(() => {});
+    if (run.operatorJobId) await enqueueOperatorJob(run.operatorJobId, { kind: "resume" }, { durable: true }).catch(() => {});
     return reply.send({ run: updated });
   });
 
@@ -225,7 +225,7 @@ export async function devAgentRoutes(app: FastifyInstance) {
     // Nudge the worker so a follow-up instruction is picked up sooner rather than waiting
     // out the next scheduled re-delay, same idiom as /resume above.
     if (run.operatorJobId && run.status === "running") {
-      await enqueueOperatorJob(run.operatorJobId, { durable: true }).catch(() => {});
+      await enqueueOperatorJob(run.operatorJobId, { kind: "resume" }, { durable: true }).catch(() => {});
     }
     return reply.code(201).send({ message });
   });
@@ -432,6 +432,6 @@ export async function createDevAgentRun(bodyInput: unknown, userId: string, repl
       },
     });
     await prisma.devAgentRun.update({ where: { id: run.id }, data: { operatorJobId: operatorJob.id } });
-    await enqueueOperatorJob(operatorJob.id, { durable: true });
+    await enqueueOperatorJob(operatorJob.id, { kind: "root", actor: { type: "user", id: userId }, origin: "autonomous" }, { durable: true });
     return reply.code(202).send({ pipeline: "dev", devAgentUrl: `/dev-agent?runId=${run.id}`, run: { ...run, operatorJobId: operatorJob.id } });
 }

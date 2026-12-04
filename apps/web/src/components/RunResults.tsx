@@ -83,7 +83,7 @@ type HealingAttempt = {
   id: string;
   testResultId?: string | null;
   testCaseId?: string | null;
-  status: "queued" | "running" | "succeeded" | "failed" | "skipped";
+  status: "queued" | "running" | "succeeded" | "failed" | "skipped" | "needs_review";
   attempt?: number;
   summary?: string | null;
   error?: string | null;

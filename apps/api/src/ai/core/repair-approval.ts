@@ -6,11 +6,16 @@ import type { AiExecutionContext } from './types.js';
 
 // Bind approval to this exact attempt and source revision. A workflow-start
 // approval is not an approval of a later proposed source change.
-export async function approveRepairProposal(attemptId: string, context: AiExecutionContext, patchedSpec: string) {
+//
+// `required: true` (repairs that add potentially side-effecting actions) demands an approval even
+// when the job/environment would not otherwise ask for one, and reports "unavailable" when there is
+// no Operator task to carry the approval - the caller must then not execute the repair.
+export type RepairApprovalOutcome = 'approved' | 'not_required' | 'unavailable';
+export async function approveRepairProposal(attemptId: string, context: AiExecutionContext, patchedSpec: string, opts: { required?: boolean } = {}): Promise<RepairApprovalOutcome> {
   const task = await prisma.operatorTask.findFirst({ where: { type: 'repair', job: { projectId: context.scope.projectId }, inputJson: { path: ['healingAttemptId'], equals: attemptId } }, include: { job: { include: { project: true, environment: true } } } });
-  if (!task) return; // Existing non-Operator repairs retain their authorization policy.
+  if (!task) return opts.required ? 'unavailable' : 'not_required'; // Existing non-Operator repairs retain their authorization policy.
   const config = (task.job.contextJson ?? {}) as Record<string, any>;
-  if (!config.repairApprovalRequired && !task.job.environment?.requiresApproval && !task.job.environment?.isProtected) return;
+  if (!opts.required && !config.repairApprovalRequired && !task.job.environment?.requiresApproval && !task.job.environment?.isProtected) return 'not_required';
   const original = context.specContent ?? '', digest = (value: string) => createHash('sha256').update(value).digest('hex');
   await prisma.testHealingAttempt.update({ where: { id: attemptId }, data: { originalSpec: original, repairedSpec: patchedSpec, targetSpec: context.repoAbsolutePath, summary: 'Repair proposed; awaiting approval' } });
   const id = `repair-${attemptId}`;
@@ -28,7 +33,7 @@ export async function approveRepairProposal(attemptId: string, context: AiExecut
     if (current.status === 'denied' || current.status === 'expired') throw new Error('Repair was not approved');
     if (current.status === 'approved') {
       if (current.resolvedBy !== current.job.project.ownerId || digest(await fs.readFile(context.repoAbsolutePath, 'utf8')) !== digest(original)) throw new Error('Repair approval does not match current source or owner');
-      return;
+      return 'approved';
     }
     await new Promise(resolve => setTimeout(resolve, 250));
   }

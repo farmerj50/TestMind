@@ -181,7 +181,7 @@ export default async function mobileRoutes(app: FastifyInstance) {
       authSessionId: body.authSessionId,
       // Mobile-specific context passed through as meta
       mobileConfigId: body.mobileConfigId,
-    } as any);
+    } as any, { kind: "root", actor: { type: "user", id: userId }, origin: "manual" });
 
     return reply.code(201).send({
       scanId: job.id,
