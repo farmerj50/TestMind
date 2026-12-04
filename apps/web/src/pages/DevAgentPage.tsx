@@ -81,10 +81,11 @@ export default function DevAgentPage() {
   const { apiFetch } = useApi();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const linkedRunId = searchParams.get("runId");
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<string>("");
   const [runs, setRuns] = useState<DevAgentRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(searchParams.get("runId"));
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(linkedRunId);
   const [run, setRun] = useState<DevAgentRun | null>(null);
   const [messages, setMessages] = useState<DevAgentMessage[]>([]);
   const [summary, setSummary] = useState<DevAgentSummary | null>(null);
@@ -109,7 +110,10 @@ export default function DevAgentPage() {
 
   useEffect(() => {
     apiFetch<{ projects: Project[] }>("/projects")
-      .then((d) => { setProjects(d.projects); if (d.projects[0]) setProjectId(d.projects[0].id); })
+      .then((d) => {
+        setProjects(d.projects);
+        if (!linkedRunId && d.projects[0]) setProjectId(d.projects[0].id);
+      })
       .catch((e) => setError(String(e)));
     // Repositories the connected GitHub account can read (same list as the Dashboard picker);
     // without a connection the page keeps the manual repository URL field.
@@ -135,7 +139,10 @@ export default function DevAgentPage() {
       .then((d) => setRuns(d.runs))
       .catch((e) => { if (!silent) setError(String(e)); });
   }
-  useEffect(() => { loadRuns(); setSelectedRunId(null); }, [projectId]);
+  useEffect(() => {
+    loadRuns();
+    if (!linkedRunId) setSelectedRunId(null);
+  }, [projectId, linkedRunId]);
   useEffect(() => {
     const t = setInterval(() => loadRuns(true), 4000);
     return () => clearInterval(t);
@@ -143,7 +150,10 @@ export default function DevAgentPage() {
 
   function loadRunDetail(silent = false) {
     if (!selectedRunId) return;
-    apiFetch<{ run: DevAgentRun }>(`/dev-agent/runs/${selectedRunId}`).then((d) => setRun(d.run)).catch((e) => { if (!silent) setError(String(e)); });
+    apiFetch<{ run: DevAgentRun }>(`/dev-agent/runs/${selectedRunId}`).then((d) => {
+      setRun(d.run);
+      if (linkedRunId === d.run.id && projectId !== d.run.projectId) setProjectId(d.run.projectId);
+    }).catch((e) => { if (!silent) setError(String(e)); });
     apiFetch<{ messages: DevAgentMessage[] }>(`/dev-agent/runs/${selectedRunId}/messages`).then((d) => setMessages(d.messages)).catch(() => {});
     apiFetch<{ summary: DevAgentSummary }>(`/dev-agent/runs/${selectedRunId}/summary`).then((d) => setSummary(d.summary)).catch(() => {});
   }
@@ -219,7 +229,15 @@ export default function DevAgentPage() {
       <div className="lg:col-span-1 space-y-4">
         <div>
           <label className="text-xs font-semibold uppercase tracking-wide tm-nav-section">Project</label>
-          <select className="w-full border rounded-md px-2 py-1.5 text-sm" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+          <select
+            className="w-full border rounded-md px-2 py-1.5 text-sm"
+            value={projectId}
+            onChange={(e) => {
+              navigate("/dev-agent", { replace: true });
+              setSelectedRunId(null);
+              setProjectId(e.target.value);
+            }}
+          >
             {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </div>

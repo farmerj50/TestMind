@@ -751,6 +751,15 @@ export default function OperatorPage() {
               )}
             </div>
 
+            {typeof job.contextJson?.devAgentRunId === "string" && job.contextJson.devAgentRunId.trim() && (
+              <a
+                href={`/dev-agent?runId=${encodeURIComponent(job.contextJson.devAgentRunId)}`}
+                className="inline-flex w-fit rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
+              >
+                Open Autonomous Dev run →
+              </a>
+            )}
+
             {job.error && (
               <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
                 {job.error}
@@ -1004,6 +1013,14 @@ export default function OperatorPage() {
                     </div>
                   </div>
                   <div className="flex items-center gap-3 shrink-0 ml-3">
+                    {typeof j.contextJson?.devAgentRunId === "string" && j.contextJson.devAgentRunId.trim() && (
+                      <a
+                        href={`/dev-agent?runId=${encodeURIComponent(j.contextJson.devAgentRunId)}`}
+                        className="text-blue-600 hover:underline text-xs"
+                      >
+                        Dev run →
+                      </a>
+                    )}
                     {primaryTestRunId(j) && (
                       <a
                         href={`/test-runs/${primaryTestRunId(j)}`}
